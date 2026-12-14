@@ -1,0 +1,48 @@
+{
+  "name": "kr-nexvanta-ai-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Android-first, local-first AI software development studio",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "node --env-file-if-exists=.env server/index.js",
+    "dev:server:watch": "node --env-file-if-exists=.env --watch server/index.js",
+    "dev:web": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "test": "node --test --test-reporter=spec server/test/*.test.js",
+    "test:perf": "node scripts/perf.mjs",
+    "verify": "node scripts/verify.mjs",
+    "audit:licenses": "node scripts/licenses.mjs",
+    "android:check": "node scripts/android-check.mjs",
+    "deploy": "node scripts/deploy.mjs"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@codemirror/lang-css": "^6.3.1",
+    "@codemirror/lang-html": "^6.4.9",
+    "@codemirror/lang-javascript": "^6.2.3",
+    "@codemirror/lang-json": "^6.0.1",
+    "@codemirror/lang-markdown": "^6.3.2",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/theme-one-dark": "^6.1.2",
+    "@codemirror/view": "^6.44.3",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "codemirror": "^6.0.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

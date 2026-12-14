@@ -1,0 +1,14 @@
+{
+  "appId": "ai.nexvanta.studio",
+  "appName": "KR Nexvanta AI Studio",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

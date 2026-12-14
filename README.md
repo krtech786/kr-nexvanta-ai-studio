@@ -13,16 +13,18 @@ OpenAI-compatible AI providers through a routed, quota-aware fallback chain.
 | --- | --- | --- |
 | Multiple independent project workspaces | Implemented | `server/services/workspaces.js` |
 | Persistent project memory + hash-chained command journal | Implemented | `server/services/journal.js` |
-| Exact resume + crash recovery | Implemented | `server/services/recovery.js` |
+| Exact resume + crash recovery | Implemented | `server/services/agent.js` |
 | One-command autonomous development | Implemented | `server/services/agent.js` |
 | Provider discovery, routing, fallback, tool orchestration | Implemented | `server/services/providers.js` |
 | Parallel agents / tasks | Implemented (bounded concurrency) | `server/services/agent.js` |
 | Text, URL, file, image, audio, video inputs | Implemented | `server/services/inputs.js` |
-| Code editor, terminal, live preview | Implemented | `web/src/` |
+| Code editor, terminal, live preview | Implemented | `src/` |
 | GitHub, Git, MCP integrations | Implemented (guarded) | `server/services/git.js`, `mcp.js` |
 | Tests, security checks, performance checks | Implemented | `server/test/`, `scripts/verify.mjs` |
-| Build + deployment preparation + verified deploy gate | Implemented (deploy gated) | `scripts/deploy.mjs`, `docs/DEPLOYMENT.md` |
+| Build + deployment preparation + verified deploy gate | Implemented (deploy gated, nothing deployed) | `scripts/deploy.mjs`, `docs/DEPLOYMENT.md` |
 | Checkpoints, diffs, rollback, reports | Implemented | `server/services/checkpoints.js` |
+| Installable PWA | Implemented | `public/manifest.webmanifest`, `public/sw.js` |
+| Native signed APK | **Blocked — no JDK/Android SDK** | `docs/ANDROID.md` |
 
 See `docs/COMPLETION.md` for the auditable, current completion report and the exact list of
 verified vs. blocked items. Nothing in this repository claims a test or deployment passed unless
@@ -53,11 +55,25 @@ pnpm build
 pnpm start        # single process serves API + built UI on 127.0.0.1:7777
 ```
 
+Quality gates (each one runs something real; see `docs/COMPLETION.md` for current evidence):
+
+```bash
+pnpm test            # 18 backend tests
+pnpm typecheck       # TypeScript
+pnpm build           # production PWA
+pnpm verify          # tests + typecheck + build + boot + real API smoke test
+pnpm test:perf       # measured latency budgets → docs/PERF.md
+pnpm audit:licenses  # installed-tree licence audit → docs/LICENSES.md
+pnpm android:check   # PWA vs native readiness; exit 2 = toolchain blocked
+pnpm deploy          # refuses to run without target, credentials and confirmation
+```
+
 ## Configuration
 
-Copy `.env.example` to `.env` (never commit it). Keys are read once and stored encrypted at rest
-(AES-256-GCM, key file permission `0600`). On Android the native shell supplies a Keystore-wrapped
-key; the Node-only fallback is documented in `docs/SECURITY.md`.
+Copy `.env.example` to `.env` (never commit it). `pnpm dev` and `pnpm start` load it
+automatically. Provider keys are read through the API and stored encrypted at rest (AES-256-GCM,
+key file permission `0600`). On Android the native shell is intended to supply a Keystore-wrapped
+key; that bridge is not implemented yet — see `docs/SECURITY.md` and `docs/ANDROID.md`.
 
 ```bash
 NEXVANTA_HOST=127.0.0.1
@@ -76,6 +92,16 @@ NEXVANTA_MASTER_KEY=        # optional, base64 32 bytes
 - Pushing, repository creation, deployments and MCP server starts are gated actions.
 - The API binds loopback by default and rejects cross-origin mutations (DNS-rebinding protection).
 
+## Documentation
+
+- `docs/ARCHITECTURE.md` — components, storage, agent loop, routing.
+- `docs/SECURITY.md` — threat model, enforced controls, and limits.
+- `docs/COMPLETION.md` — current evidence: what was executed and what is blocked.
+- `docs/DEPLOYMENT.md` — verified deploy gate and hosting constraints.
+- `docs/ANDROID.md` — PWA install and the blocked native path.
+- `docs/LICENSES.md` — generated inventory of the installed dependency tree.
+- `docs/PERF.md` — generated local latency measurements.
+
 ## License
 
-MIT (this project). Every dependency is audited; see `docs/LICENSES.md`.
+MIT (this project). Every installed dependency is audited; see `docs/LICENSES.md`.

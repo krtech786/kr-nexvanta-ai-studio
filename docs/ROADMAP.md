@@ -26,7 +26,7 @@ Status is evidence-based. A milestone is only `done` when its tests ran in this 
 
 - File tree, CodeMirror editor, terminal, live preview, SSE events.
 - Checkpoints (create/diff/rollback), journal viewer, report viewer.
-- Tests: checkpoint restore and diff; production build.
+- Tests: checkpoint restore and diff; production build; typecheck.
 
 ## M4 — Inputs and integrations (done)
 
@@ -35,13 +35,14 @@ Status is evidence-based. A milestone is only `done` when its tests ran in this 
 - MCP stdio client (initialize, tools/list, tools/call) with a fake-server test.
 - Tests: SSRF rejection, MCP handshake, git commit.
 
-## M5 — Hardening and delivery (done with documented blockers)
+## M5 — Hardening and delivery (done for local/PWA)
 
 - Security headers, origin checks, rate limits, output caps, prompt-injection labelling.
-- License audit, dependency audit, performance smoke test.
+- Licence audit (160 packages, 0 blocked), performance budgets, end-to-end verification gate.
 - Deploy script with independent verification (health + build hash); refuses to claim success
   without a live probe. No credentials/infrastructure provided → deployment not attempted.
-- Android: PWA + Capacitor config; APK build blocked by missing JDK/SDK (documented).
+- Android: installable PWA + Capacitor config scaffold; APK build blocked by missing JDK/SDK
+  (documented in `docs/ANDROID.md`).
 
 ## M6 — Next (not started)
 

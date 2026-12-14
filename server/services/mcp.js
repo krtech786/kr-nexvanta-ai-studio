@@ -1,0 +1,208 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { getDb, now } from '../db.js';
+import { appendJournal } from './journal.js';
+import { emitWorkspaceEvent } from '../events.js';
+import { assertApproved } from './approvals.js';
+import { HttpError, ApprovalRequired, redact } from '../security.js';
+
+const clients = new Map();
+const protocolVersion = '2024-11-05';
+
+function configPath(workspace) { return path.join(workspace.path, '.nexvanta', 'mcp.json'); }
+
+export function readConfig(workspace) {
+  const file = configPath(workspace);
+  if (!fs.existsSync(file)) return { servers: [] };
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return { servers: Array.isArray(data.servers) ? data.servers : [] };
+  } catch {
+    throw new HttpError(500, 'MCP config is not valid JSON');
+  }
+}
+
+function writeConfig(workspace, config) {
+  fs.mkdirSync(path.dirname(configPath(workspace)), { recursive: true });
+  fs.writeFileSync(configPath(workspace), JSON.stringify(config, null, 2), 'utf8');
+}
+
+export function addServer(workspace, { name, command, args = [], env = {}, enabled = true }) {
+  const cleanName = String(name || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(cleanName)) throw new HttpError(400, 'Server name must be 1-40 chars [A-Za-z0-9_-]');
+  if (!command || typeof command !== 'string') throw new HttpError(400, 'Command required');
+  if (!Array.isArray(args) || args.some((a) => typeof a !== 'string')) throw new HttpError(400, 'Args must be strings');
+  const config = readConfig(workspace);
+  if (config.servers.some((s) => s.name === cleanName)) throw new HttpError(409, 'Server already exists');
+  config.servers.push({ name: cleanName, command, args, env: env && typeof env === 'object' ? env : {}, enabled: !!enabled });
+  writeConfig(workspace, config);
+  appendJournal(workspace.id, 'mcp.server_added', 'user', { name: cleanName, command });
+  return { name: cleanName };
+}
+
+export function removeServer(workspace, name) {
+  const config = readConfig(workspace);
+  const next = config.servers.filter((s) => s.name !== name);
+  if (next.length === config.servers.length) throw new HttpError(404, 'Server not found');
+  writeConfig(workspace, { servers: next });
+  stopClient(workspace.id, name);
+  appendJournal(workspace.id, 'mcp.server_removed', 'user', { name });
+  return { removed: true };
+}
+
+export function listServers(workspace) {
+  const config = readConfig(workspace);
+  return config.servers.map((server) => {
+    const client = clients.get(key(workspace.id, server.name));
+    return {
+      name: server.name, command: server.command, args: server.args, enabled: server.enabled !== false,
+      running: !!client?.ready, pid: client?.child?.pid || null, tools: client?.tools || [],
+      stderr_tail: client?.stderr || '',
+    };
+  });
+}
+
+function key(workspaceId, name) { return `${workspaceId}:${name}`; }
+
+class McpClient {
+  constructor(workspace, server) {
+    this.workspace = workspace;
+    this.server = server;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.buffer = '';
+    this.stderr = '';
+    this.tools = [];
+    this.ready = false;
+    this.child = null;
+  }
+
+  async start() {
+    const env = {
+      PATH: process.env.PATH || '/usr/bin:/bin', HOME: process.env.HOME || '/tmp',
+      TMPDIR: process.env.TMPDIR || '/tmp', LANG: process.env.LANG || 'C',
+      ...Object.fromEntries(Object.entries(this.server.env || {}).map(([k, v]) => [k, String(v)])),
+    };
+    this.child = spawn(this.server.command, this.server.args || [], {
+      cwd: this.workspace.path, env, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child.on('error', (err) => this.failAll(`spawn error: ${err.message}`));
+    this.child.on('exit', () => {
+      this.ready = false;
+      this.failAll('MCP server exited');
+    });
+    this.child.stderr.on('data', (chunk) => {
+      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-4000);
+    });
+    this.child.stdout.on('data', (chunk) => this.onData(chunk));
+    const init = await this.request('initialize', {
+      protocolVersion, capabilities: {}, clientInfo: { name: 'kr-nexvanta-ai-studio', version: '0.1.0' },
+    }, 20_000);
+    this.notify('notifications/initialized', {});
+    const listed = await this.request('tools/list', {}, 20_000);
+    this.tools = Array.isArray(listed?.tools) ? listed.tools : [];
+    this.ready = true;
+    return { init, tools: this.tools };
+  }
+
+  onData(chunk) {
+    this.buffer += chunk.toString('utf8');
+    if (this.buffer.length > 10 * 1024 * 1024) { this.buffer = ''; return; }
+    let index;
+    while ((index = this.buffer.indexOf('\n')) !== -1) {
+      const line = this.buffer.slice(0, index).trim();
+      this.buffer = this.buffer.slice(index + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id != null && this.pending.has(msg.id)) {
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new HttpError(502, `MCP error: ${msg.error.message || 'unknown'}`));
+        else resolve(msg.result);
+      }
+    }
+  }
+
+  notify(method, params) {
+    const payload = JSON.stringify({ jsonrpc: '2.0', method, params });
+    this.child.stdin.write(payload + '\n');
+  }
+
+  request(method, params, timeoutMs = 30_000) {
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new HttpError(504, `MCP request timed out: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try { this.child.stdin.write(payload + '\n'); } catch (err) { clearTimeout(timer); this.pending.delete(id); reject(err); }
+    });
+  }
+
+  failAll(message) {
+    for (const { reject, timer } of this.pending.values()) { clearTimeout(timer); reject(new HttpError(502, message)); }
+    this.pending.clear();
+  }
+
+  async call(name, args) {
+    if (!this.ready) throw new HttpError(409, 'MCP server is not running');
+    return this.request('tools/call', { name, arguments: args || {} }, 60_000);
+  }
+
+  stop() {
+    try { this.child?.kill('SIGTERM'); } catch { /* already gone */ }
+    setTimeout(() => { try { this.child?.kill('SIGKILL'); } catch { /* gone */ } }, 1500).unref?.();
+    this.failAll('MCP server stopped');
+    this.ready = false;
+  }
+}
+
+export async function startServer(workspace, name, { approvalId } = {}) {
+  const config = readConfig(workspace);
+  const server = config.servers.find((s) => s.name === name);
+  if (!server) throw new HttpError(404, 'MCP server not found');
+  if (!approvalId) {
+    throw new ApprovalRequired('mcp_start', { name, command: server.command, args: server.args });
+  }
+  assertApproved(workspace.id, approvalId, 'mcp_start');
+  const id = key(workspace.id, name);
+  if (clients.get(id)?.ready) return { already: true, tools: clients.get(id).tools };
+  const client = new McpClient(workspace, server);
+  clients.set(id, client);
+  try {
+    const info = await client.start();
+    appendJournal(workspace.id, 'mcp.started', 'user', { name, tools: client.tools.map((t) => t.name), approval_id: approvalId });
+    emitWorkspaceEvent(workspace.id, 'mcp.started', { name });
+    return { started: true, tools: client.tools, server_info: info.init?.serverInfo || null };
+  } catch (err) {
+    clients.delete(id);
+    client.stop();
+    throw err instanceof HttpError ? err : new HttpError(502, `MCP start failed: ${redact(err.message)}`);
+  }
+}
+
+export async function callTool(workspace, name, toolName, args = {}) {
+  const client = clients.get(key(workspace.id, name));
+  if (!client?.ready) throw new HttpError(409, 'MCP server is not running; start it first');
+  const result = await client.call(toolName, args);
+  appendJournal(workspace.id, 'mcp.tool_called', 'agent', { name, tool: toolName, error: !!result?.isError });
+  emitWorkspaceEvent(workspace.id, 'mcp.call', { name, tool: toolName });
+  return result;
+}
+
+export function stopClient(workspaceId, name) {
+  const client = clients.get(key(workspaceId, name));
+  if (!client) return { stopped: false };
+  client.stop();
+  clients.delete(key(workspaceId, name));
+  return { stopped: true };
+}
+
+export function stopAll() {
+  for (const [id, client] of clients) { client.stop(); clients.delete(id); }
+}

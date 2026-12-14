@@ -76,8 +76,9 @@ Ollama. Quotas are enforced locally per UTC day (`requests`, `tokens`).
 - `runCommand` uses `spawn(shell, ['-lc', cmd], {cwd})`, a 30s default timeout, 1 MiB output cap and
   a denylist (`rm -rf /`, `mkfs`, `dd of=/dev/`, fork bombs, shutdown, `git push` without approval).
 - HTTP fetching blocks loopback/link-local/private ranges unless `allowLocal` is set for a provider.
-- Credentials: AES-256-GCM with a random key file (`0600`), or `NEXVANTA_MASTER_KEY`. The native
-  Android shell wraps this key with Android Keystore; see `docs/SECURITY.md` for the boundary.
+- Credentials: AES-256-GCM with a random key file (`0600`), or `NEXVANTA_MASTER_KEY`. The intended
+  Android shell would wrap this key with Android Keystore, but that bridge is **not implemented or
+  device-verified**; see `docs/SECURITY.md` for the actual boundary.
 - Server binds `127.0.0.1`. Non-loopback binding requires `NEXVANTA_AUTH_TOKEN`; mutations check
   `Origin` against the configured host.
 
@@ -93,6 +94,7 @@ The PWA manifest and hand-written service worker cache the app shell only, never
 Two layers:
 
 1. **PWA (available now):** installable, offline shell, served by the local Node service.
-2. **Capacitor shell (scaffolded):** `capacitor.config.ts` + `android/README.md`. Building the APK
-   requires a JDK 17 and Android SDK, which are absent in this environment; the exact build and
+2. **Capacitor shell (scaffolded, blocked):** `capacitor.config.json` plus `docs/ANDROID.md`.
+   Capacitor packages and the `android/` project are intentionally not added. Building the APK
+   requires a JDK 21 and Android SDK, which are absent in this environment; the exact build and
    Keystore bridge steps are documented rather than faked.
