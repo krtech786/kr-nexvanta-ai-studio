@@ -1,0 +1,32 @@
+# Runtime data (workspaces, SQLite DB, secrets, uploads)
+data/
+.nexvanta-data/
+
+# Dependencies and build output
+node_modules/
+dist/
+.vite/
+*.log
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Android/Capacitor build artifacts (when the native toolchain is present)
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+*.apk
+*.aab
+
+# Test artifacts
+coverage/
+test-results/
+playwright-report/
