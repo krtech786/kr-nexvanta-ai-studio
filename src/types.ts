@@ -73,6 +73,8 @@ export interface Session {
   created_at: string;
   updated_at: string;
   tasks?: Task[];
+  task_count?: number;
+  task_done?: number;
   messages?: Message[];
   approvals?: Approval[];
 }

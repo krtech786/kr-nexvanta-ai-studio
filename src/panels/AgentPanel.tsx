@@ -156,7 +156,7 @@ export function AgentPanel({ overview, refreshKey, onChanged, notify }: {
               </div>
               <div className="session-item-bottom">
                 <span className="mono">{timeAgo(s.created_at)}</span>
-                <span>{s.tasks?.length || 0} task{(s.tasks?.length || 0) === 1 ? '' : 's'}</span>
+                <span>{s.task_done ?? 0}/{s.task_count ?? s.tasks?.length ?? 0} tasks</span>
               </div>
             </button>
           ))}

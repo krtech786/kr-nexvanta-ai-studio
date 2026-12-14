@@ -16,8 +16,17 @@ const runningSessions = new Set();
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 
 export function listSessions(workspaceId) {
-  return getDb().prepare('SELECT * FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 100').all(workspaceId)
-    .map((row) => sanitizeSession(row));
+  const db = getDb();
+  return db.prepare(`
+    SELECT s.*,
+      (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id) AS task_count,
+      (SELECT COUNT(*) FROM tasks t WHERE t.session_id = s.id AND t.status = 'completed') AS task_done
+    FROM sessions s WHERE s.workspace_id = ? ORDER BY s.created_at DESC LIMIT 100
+  `).all(workspaceId).map((row) => ({
+    ...sanitizeSession(row),
+    task_count: Number(row.task_count || 0),
+    task_done: Number(row.task_done || 0),
+  }));
 }
 
 function sanitizeSession(row) {
