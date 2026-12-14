@@ -4,8 +4,13 @@ import { getApproval } from './approvals.js';
 import { config } from '../config.js';
 import { ApprovalRequired, HttpError, checkCommand, runCommand, safeJoin, redact, sha256 } from '../security.js';
 
-export async function execTerminal(workspace, { command, cwd = '.', approvalId = null, actor = 'user' } = {}) {
+/**
+ * Validate a shell command against policy and (when required) a matching approved approval.
+ * Shared by the synchronous runner and the streaming job service so both enforce identical rules.
+ */
+export function authorizeCommand(workspace, { command, approvalId = null, actor = 'user' } = {}) {
   const clean = String(command || '').trim();
+  if (!clean) throw new HttpError(400, 'Command is required');
   const policy = checkCommand(clean);
   if (policy.allowed === false) throw new HttpError(403, `Command blocked: ${policy.reason}`);
   if (policy.requiresApproval) {
@@ -17,6 +22,11 @@ export async function execTerminal(workspace, { command, cwd = '.', approvalId =
     if (approval.payload?.command !== clean) throw new HttpError(403, 'Approval was issued for a different command');
     appendJournal(workspace.id, 'approval.used', actor, { approval_id: approval.id, action: 'run_command' });
   }
+  return clean;
+}
+
+export async function execTerminal(workspace, { command, cwd = '.', approvalId = null, actor = 'user' } = {}) {
+  const clean = authorizeCommand(workspace, { command, approvalId, actor });
   const dir = safeJoin(workspace.path, cwd || '.');
   const res = await runCommand(clean, { cwd: dir, timeoutMs: config.commandTimeoutMs });
   appendJournal(workspace.id, 'command.executed', actor, {

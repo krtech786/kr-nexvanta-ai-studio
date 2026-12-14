@@ -16,6 +16,7 @@ import * as git from '../services/git.js';
 import * as mcp from '../services/mcp.js';
 import * as inputs from '../services/inputs.js';
 import { execTerminal } from '../services/terminal.js';
+import * as terminalJobs from '../services/terminal-jobs.js';
 import { systemInfo, buildId, buildHash } from '../services/system.js';
 
 export const router = express.Router();
@@ -216,6 +217,69 @@ router.post('/workspaces/:id/terminal', wrap(async (req, res) => {
   }
 }));
 
+/* Streaming terminal jobs: long-running commands, live output, stdin and cancellation. */
+
+router.post('/workspaces/:id/terminal/jobs', wrap(async (req, res) => {
+  const workspace = ws(req);
+  try {
+    const job = terminalJobs.startJob(workspace, {
+      command: req.body?.command, cwd: req.body?.cwd || '.', approvalId: req.body?.approvalId || null,
+    });
+    res.status(201).json(job);
+  } catch (err) {
+    if (err instanceof ApprovalRequired) {
+      return approvalResponse(res, req, 'run_command', { command: String(req.body?.command || ''), reason: err.payload.reason });
+    }
+    throw err;
+  }
+}));
+
+router.get('/workspaces/:id/terminal/jobs', wrap(async (req, res) => {
+  const workspace = ws(req);
+  res.json(terminalJobs.listJobs(workspace.id));
+}));
+
+router.get('/terminal/jobs/:jobId', wrap(async (req, res) => {
+  res.json(terminalJobs.getJob(req.params.jobId, { includeOutput: req.query.output !== 'false', after: Number(req.query.after) || 0 }));
+}));
+
+router.get('/terminal/jobs/:jobId/stream', (req, res) => {
+  const after = Number(req.query.after) || 0;
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  let subscription;
+  try {
+    subscription = terminalJobs.subscribeJob(req.params.jobId, {
+      after,
+      onChunk: (chunk) => send('chunk', chunk),
+      onExit: (info) => { send('exit', info); res.end(); },
+    });
+  } catch (err) {
+    send('error', { error: err.message });
+    return res.end();
+  }
+  send('ready', { job: subscription.job, after });
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), 15_000);
+  req.on('close', () => { clearInterval(heartbeat); subscription.unsubscribe(); });
+});
+
+router.post('/terminal/jobs/:jobId/input', wrap(async (req, res) => {
+  res.json(terminalJobs.sendInput(req.params.jobId, req.body?.data ?? ''));
+}));
+
+router.post('/terminal/jobs/:jobId/cancel', wrap(async (req, res) => {
+  res.json(terminalJobs.cancelJob(req.params.jobId));
+}));
+
+router.delete('/terminal/jobs/:jobId', wrap(async (req, res) => {
+  res.json(terminalJobs.removeJob(req.params.jobId));
+}));
+
 /* ----------------------------------- git ---------------------------------- */
 
 router.get('/workspaces/:id/git/status', wrap(async (req, res) => res.json(await git.gitStatus(ws(req)))));
@@ -333,11 +397,21 @@ router.post('/inputs/:inputId/transcribe', wrap(async (req, res) => {
   }
 }));
 
+const INLINE_SAFE = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp',
+  'audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/mp4', 'audio/webm',
+  'video/mp4', 'video/webm', 'application/pdf',
+]);
+
 router.get('/inputs/:inputId/file', wrap(async (req, res) => {
   const input = inputs.getInput(req.params.inputId);
   if (!input.stored_path || !fs.existsSync(input.stored_path)) throw new HttpError(404, 'Stored file not found');
-  res.setHeader('Content-Type', input.mime || 'application/octet-stream');
-  res.setHeader('Content-Disposition', `inline; filename="${input.name.replace(/"/g, '')}"`);
+  const inline = INLINE_SAFE.has(String(input.mime || '').toLowerCase());
+  const filename = String(input.name || 'input.bin').replace(/[\r\n"\\]/g, '_').slice(0, 120);
+  res.setHeader('Content-Type', inline ? input.mime : 'application/octet-stream');
+  res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${filename}"`);
+  res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
   fs.createReadStream(input.stored_path).pipe(res);
 }));
@@ -402,5 +476,14 @@ function filesSafe(root, rel) {
   const resolvedRoot = fs.realpathSync(root);
   const target = path.resolve(resolvedRoot, rel);
   if (!target.startsWith(resolvedRoot + path.sep)) throw new Error('escape');
+  // A symlink inside the workspace must not expose files outside it.
+  let probe = target;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  const real = fs.realpathSync(probe);
+  if (real !== resolvedRoot && !real.startsWith(resolvedRoot + path.sep)) throw new Error('escape');
   return target;
 }

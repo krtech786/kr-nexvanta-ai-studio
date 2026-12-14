@@ -32,6 +32,7 @@ export interface Task {
   prompt: string;
   deps: string[];
   status: string;
+  phase?: 'research' | 'architecture' | 'development' | 'qa';
   attempts: number;
   result: string | null;
   error: string | null;
@@ -161,6 +162,7 @@ export interface SystemInfo {
   app: { version: string; build: string; build_hash: string | null; root: string };
   runtime: { node: string; platform: string; arch: string; pid: number; uptime_s: number };
   data_dir: string;
+  security?: { secrets_encryption: string; master_key_source: string; hardware_backed_key: boolean; note: string };
   limits: Record<string, number>;
   tools: Record<string, string | null>;
   capabilities: Record<string, boolean>;
@@ -173,4 +175,31 @@ export interface CheckpointDiff {
   removed: { path: string; size: number }[];
   modified: { path: string; old_size: number; size: number; patch?: string }[];
   truncated: boolean;
+}
+
+export interface TerminalChunk {
+  seq: number;
+  stream: 'stdout' | 'stderr' | 'system';
+  text: string;
+  at: string;
+}
+
+export interface TerminalJob {
+  id: string;
+  workspace_id: string;
+  command: string;
+  cwd: string;
+  status: 'running' | 'exited' | 'failed' | 'cancelled' | 'timed_out';
+  code: number | null;
+  signal: string | null;
+  pid: number | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number;
+  timed_out: boolean;
+  cancelled: boolean;
+  truncated: boolean;
+  output_bytes: number;
+  last_seq: number;
+  output?: TerminalChunk[];
 }

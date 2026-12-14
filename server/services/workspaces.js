@@ -6,7 +6,7 @@ import { config, paths, ensureDataDirs } from '../config.js';
 import { getDb, now, parseJson } from '../db.js';
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
-import { HttpError, slugify, runCommand, assertWorkspaceRoot } from '../security.js';
+import { HttpError, slugify, assertWorkspaceRoot } from '../security.js';
 
 const DEFAULT_SETTINGS = {
   allow_paid: false,
@@ -154,17 +154,21 @@ export function updateWorkspace(id, patch = {}) {
 export function deleteWorkspace(id, { confirm, purge = false } = {}) {
   const ws = getWorkspace(id);
   if (confirm !== ws.name) throw new HttpError(400, 'Confirmation must match the workspace name');
-  getDb().prepare('DELETE FROM workspaces WHERE id = ?').run(id);
-  let purged = false;
+  // Validate every destructive precondition before unregistering, so a refusal changes nothing.
+  let purgeRoot = null;
   if (purge) {
     const rootReal = assertWorkspaceRoot(ws.path);
-    const projectsReal = path.resolve(paths.projects);
-    if (rootReal.startsWith(projectsReal + path.sep)) {
-      fs.rmSync(rootReal, { recursive: true, force: true });
-      purged = true;
-    } else {
+    const projectsReal = fs.realpathSync(paths.projects);
+    if (!rootReal.startsWith(projectsReal + path.sep)) {
       throw new HttpError(400, 'Refusing to purge a custom-path workspace; remove it manually');
     }
+    purgeRoot = rootReal;
+  }
+  getDb().prepare('DELETE FROM workspaces WHERE id = ?').run(id);
+  let purged = false;
+  if (purgeRoot) {
+    fs.rmSync(purgeRoot, { recursive: true, force: true });
+    purged = true;
   }
   emitWorkspaceEvent(id, 'workspace.deleted', { id });
   return { deleted: true, purged };

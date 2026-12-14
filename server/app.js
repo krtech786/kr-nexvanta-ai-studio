@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config, ROOT, isLoopbackHost, ensureAccessToken } from './config.js';
 import { router, servePreview } from './routes/api.js';
-import { HttpError, redact } from './security.js';
+import { HttpError, redact, redactDeep } from './security.js';
 
 export function createApp() {
   const app = express();
@@ -93,7 +93,7 @@ export function createApp() {
     if (status >= 500) console.error('[api]', req.method, req.originalUrl, redact(err.stack || err.message));
     res.status(status).json({
       error: status >= 500 ? 'Internal server error' : err.message,
-      details: err.details ? JSON.parse(redact(JSON.stringify(err.details))) : undefined,
+      details: err.details ? redactDeep(err.details) : undefined,
       ...(process.env.NEXVANTA_DEBUG && status >= 500 ? { stack: redact(err.stack) } : {}),
     });
   });

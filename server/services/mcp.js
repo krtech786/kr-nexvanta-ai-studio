@@ -24,18 +24,30 @@ export function readConfig(workspace) {
 }
 
 function writeConfig(workspace, config) {
-  fs.mkdirSync(path.dirname(configPath(workspace)), { recursive: true });
-  fs.writeFileSync(configPath(workspace), JSON.stringify(config, null, 2), 'utf8');
+  fs.mkdirSync(path.dirname(configPath(workspace)), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(configPath(workspace), JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(configPath(workspace), 0o600); } catch { /* best effort */ }
 }
 
 export function addServer(workspace, { name, command, args = [], env = {}, enabled = true }) {
   const cleanName = String(name || '').trim();
   if (!/^[A-Za-z0-9_-]{1,40}$/.test(cleanName)) throw new HttpError(400, 'Server name must be 1-40 chars [A-Za-z0-9_-]');
   if (!command || typeof command !== 'string') throw new HttpError(400, 'Command required');
+  if (command.length > 500) throw new HttpError(400, 'Command is too long');
   if (!Array.isArray(args) || args.some((a) => typeof a !== 'string')) throw new HttpError(400, 'Args must be strings');
+  if (args.length > 64 || args.join(' ').length > 4000) throw new HttpError(400, 'Too many or too-long arguments');
+  const cleanEnv = {};
+  if (env && typeof env === 'object') {
+    for (const [k, v] of Object.entries(env)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,80}$/.test(k)) throw new HttpError(400, `Invalid environment variable name: ${k}`);
+      cleanEnv[k] = String(v);
+      if (cleanEnv[k].length > 4000) throw new HttpError(400, `Environment variable ${k} is too long`);
+    }
+  }
+  if (JSON.stringify(cleanEnv).length > 16_384) throw new HttpError(400, 'Environment block is too large');
   const config = readConfig(workspace);
   if (config.servers.some((s) => s.name === cleanName)) throw new HttpError(409, 'Server already exists');
-  config.servers.push({ name: cleanName, command, args, env: env && typeof env === 'object' ? env : {}, enabled: !!enabled });
+  config.servers.push({ name: cleanName, command, args, env: cleanEnv, enabled: !!enabled });
   writeConfig(workspace, config);
   appendJournal(workspace.id, 'mcp.server_added', 'user', { name: cleanName, command });
   return { name: cleanName };
@@ -169,7 +181,8 @@ export async function startServer(workspace, name, { approvalId } = {}) {
   if (!approvalId) {
     throw new ApprovalRequired('mcp_start', { name, command: server.command, args: server.args });
   }
-  assertApproved(workspace.id, approvalId, 'mcp_start');
+  const approval = assertApproved(workspace.id, approvalId, 'mcp_start');
+  if (approval.payload?.name && approval.payload.name !== name) throw new HttpError(403, 'Approval was issued for a different MCP server');
   const id = key(workspace.id, name);
   if (clients.get(id)?.ready) return { already: true, tools: clients.get(id).tools };
   const client = new McpClient(workspace, server);

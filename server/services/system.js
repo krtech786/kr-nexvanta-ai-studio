@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { ROOT, VERSION, config, paths } from '../config.js';
 import { runCommand } from '../security.js';
+import { masterKeySource } from './secrets.js';
 
 let cachedBuildId = null;
 
@@ -56,6 +57,12 @@ export async function systemInfo() {
     app: { version: VERSION, build: buildId(), build_hash: buildHash(), root: ROOT },
     runtime: { node: process.version, platform: process.platform, arch: process.arch, pid: process.pid, uptime_s: Math.round(process.uptime()) },
     data_dir: config.dataDir,
+    security: {
+      secrets_encryption: 'AES-256-GCM',
+      master_key_source: masterKeySource(),
+      hardware_backed_key: false,
+      note: 'Android Keystore wrapping is not implemented; see docs/SECURITY.md.',
+    },
     limits: {
       max_parallel: config.maxParallel, max_tool_steps: config.maxToolSteps,
       command_timeout_ms: config.commandTimeoutMs, max_upload_bytes: config.maxUploadBytes,

@@ -54,10 +54,33 @@ function hydrateTask(row) {
   return {
     id: row.id, session_id: row.session_id, workspace_id: row.workspace_id, seq: Number(row.seq),
     title: row.title, prompt: row.prompt, deps: parseJson(row.deps_json, []), status: row.status,
+    phase: taskPhase(row),
     attempts: Number(row.attempts), result: row.result, error: row.error,
     created_at: row.created_at, updated_at: row.updated_at,
   };
 }
+
+/**
+ * SDLC phase for a task. An explicit "[Phase]" title tag wins; otherwise it is derived from the
+ * title only. The prompt is deliberately not scanned: workspace paths can contain words like
+ * "test" or "plan" and would misclassify every task in that project.
+ */
+export function taskPhase(task) {
+  const title = String(task?.title || '').toLowerCase();
+  const tagged = title.match(/^\[(research|architecture|development|qa)\]/);
+  if (tagged) return tagged[1];
+  if (/\b(verify|test|qa|typecheck|lint|validate|regression|check)\b/.test(title)) return 'qa';
+  if (/\b(research|investigat|explore|inspect|survey|audit|analy[sz]e|discover)\b/.test(title)) return 'research';
+  if (/\b(architect|design|schema|data model|api design|plan)\b/.test(title)) return 'architecture';
+  return 'development';
+}
+
+const PHASE_GUIDANCE = {
+  research: 'You are in the RESEARCH phase. Gather facts with read-only tools. Do not rewrite the project yet; report concrete findings and constraints.',
+  architecture: 'You are in the ARCHITECTURE phase. Define structure, interfaces and data flow before large edits. Prefer design notes or small skeleton changes over broad rewrites.',
+  development: 'You are in the DEVELOPMENT phase. Implement the task with minimal coherent changes, then sanity-check them.',
+  qa: 'You are in the QA phase. Run real checks (tests, typecheck, build) and report exact results. Never claim a check passed unless its command ran and exited 0.',
+};
 
 function addMessage(workspaceId, sessionId, role, content, meta = {}) {
   const info = getDb().prepare(
@@ -108,6 +131,10 @@ async function planSession(workspace, sessionId, goal) {
   const summary = workspaceSummary(workspace);
   const system = `You are the planning engine of KR Nexvanta AI Studio, a local-first software studio.
 Break the user's goal into 2-6 concrete, independently executable tasks for coding agents.
+Cover the software lifecycle in order where it makes sense: [Research] understand the codebase and
+constraints, [Architecture] decide structure/interfaces/data model, [Development] implement,
+[QA] run real checks and verify. Start each task title with its phase tag, e.g. "[Research] Map the
+existing auth flow". Skip a phase only when the goal genuinely does not need it.
 Return ONLY valid JSON with this shape:
 {"title":"short title","tasks":[{"id":"short-id","title":"...","prompt":"specific instructions including files to touch","deps":["other-id"]}]}
 Rules: no cyclic deps; each task must be verifiable; prefer small tasks; never include secrets.
@@ -185,9 +212,9 @@ export function fallbackPlan(goal) {
   return {
     title: String(goal).slice(0, 70),
     tasks: [
-      { id: 'inspect', title: 'Inspect workspace', prompt: `Inspect the existing files and summarize what is relevant to this goal.\nGoal: ${goal}`, deps: [] },
-      { id: 'implement', title: 'Implement the goal', prompt: `Implement the requested goal with the available tools. Make the smallest coherent change, then verify it.\nGoal: ${goal}`, deps: ['inspect'] },
-      { id: 'verify', title: 'Verify and report', prompt: `Review the changes, run any relevant checks that exist, and report what was verified versus not verified.\nGoal: ${goal}`, deps: ['implement'] },
+      { id: 'inspect', title: '[Research] Inspect workspace', prompt: `Inspect the existing files and summarize what is relevant to this goal.\nGoal: ${goal}`, deps: [] },
+      { id: 'implement', title: '[Development] Implement the goal', prompt: `Implement the requested goal with the available tools. Make the smallest coherent change, then verify it.\nGoal: ${goal}`, deps: ['inspect'] },
+      { id: 'verify', title: '[QA] Verify and report', prompt: `Review the changes, run any relevant checks that exist, and report what was verified versus not verified.\nGoal: ${goal}`, deps: ['implement'] },
     ],
   };
 }
@@ -284,6 +311,8 @@ async function runTask(workspace, sessionId, task) {
 
   const system = `You are a coding agent inside KR Nexvanta AI Studio, working directly in the project workspace.
 Workspace root: ${workspace.path}
+Current phase: ${task.phase.toUpperCase()} (${task.seq})
+${PHASE_GUIDANCE[task.phase]}
 Rules:
 - Use the provided tools to inspect before editing. Never invent file contents.
 - Paths are workspace-relative. Do not touch .git or .nexvanta.
@@ -410,11 +439,14 @@ async function finalize(workspace, sessionId, tasks, status) {
   lines.push('');
   lines.push('## Tasks');
   lines.push('');
-  lines.push('| # | Task | Status | Attempts | Result |');
-  lines.push('| --- | --- | --- | --- | --- |');
+  lines.push('| # | Phase | Task | Status | Attempts | Result |');
+  lines.push('| --- | --- | --- | --- | --- | --- |');
   for (const t of tasks) {
-    lines.push(`| ${t.seq} | ${escapeCell(t.title)} | ${t.status} | ${t.attempts} | ${escapeCell(String(t.result || t.error || '').slice(0, 160))} |`);
+    lines.push(`| ${t.seq} | ${t.phase || 'development'} | ${escapeCell(t.title)} | ${t.status} | ${t.attempts} | ${escapeCell(String(t.result || t.error || '').slice(0, 160))} |`);
   }
+  const phaseCounts = tasks.reduce((acc, task) => { acc[task.phase || 'development'] = (acc[task.phase || 'development'] || 0) + 1; return acc; }, {});
+  lines.push('');
+  lines.push(`**Lifecycle coverage:** ${['research', 'architecture', 'development', 'qa'].map((phase) => `${phase} ${phaseCounts[phase] || 0}`).join(' · ')}`);
   lines.push('');
   lines.push('## File changes');
   lines.push('');

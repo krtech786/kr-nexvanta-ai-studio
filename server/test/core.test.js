@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { setup } from './helpers.js';
 
@@ -64,6 +66,13 @@ test('workspace registry creates unique slugs and enforces confirmation on delet
   const removed = env.workspaces.deleteWorkspace(second.id, { confirm: second.name });
   assert.equal(removed.deleted, true);
   assert.equal(fs.existsSync(second.path), true, 'custom/registered workspace files are kept unless purged');
+
+  const customDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexvanta-custom-'));
+  const custom = env.workspaces.createWorkspace({ name: 'Custom path workspace', customPath: customDir });
+  assert.throws(() => env.workspaces.deleteWorkspace(custom.id, { confirm: custom.name, purge: true }), /Refusing to purge/);
+  assert.ok(env.workspaces.getWorkspace(custom.id), 'a refused purge must not unregister the workspace');
+  env.workspaces.deleteWorkspace(custom.id, { confirm: custom.name });
+  fs.rmSync(customDir, { recursive: true, force: true });
 });
 
 test('secrets round-trip encrypted and are not exposed in provider listing', async (t) => {
@@ -77,4 +86,36 @@ test('secrets round-trip encrypted and are not exposed in provider listing', asy
   const provider = env.providers.createProvider({ name: 'Test OpenAI', kind: 'openai', base_url: 'https://api.example.com', model: 'x', api_key: 'sk-abcdefghijklmnop' });
   assert.equal(provider.has_key, true);
   assert.equal(JSON.stringify(provider).includes('sk-abcdefghijklmnop'), false);
+});
+
+test('master key rotation re-encrypts every secret and keeps them readable', async (t) => {
+  const env = await setup('rotate');
+  t.after(() => env.cleanup());
+  const { setSecret, getSecret, rotateMasterKey } = await import('../services/secrets.js');
+  setSecret('rotate:one', 'value-one');
+  setSecret('rotate:two', 'value-two');
+
+  const next = crypto.randomBytes(32);
+  const result = rotateMasterKey(next);
+  assert.equal(result.rotated, 2);
+  assert.equal(getSecret('rotate:one'), 'value-one');
+  assert.equal(getSecret('rotate:two'), 'value-two');
+  assert.throws(() => rotateMasterKey(next), /equals the current key/);
+  assert.throws(() => rotateMasterKey(Buffer.alloc(16)), /32 bytes/);
+});
+
+test('file listing hides dependency trees at any depth but keeps project folders', async (t) => {
+  const env = await setup('listing');
+  t.after(() => env.cleanup());
+  env.files.writeWorkspaceFile(env.workspace, 'src/app.js', 'console.log(1)');
+  env.files.writeWorkspaceFile(env.workspace, 'node_modules/pkg/index.js', 'x');
+  env.files.writeWorkspaceFile(env.workspace, 'src/node_modules/dep/index.js', 'x');
+  env.files.writeWorkspaceFile(env.workspace, 'dist/bundle.js', 'x');
+  env.files.writeWorkspaceFile(env.workspace, 'src/dist/custom.js', 'x');
+
+  const paths = env.files.listFiles(env.workspace, { depth: 5 }).entries.map((entry) => entry.path);
+  assert.ok(paths.includes('src/app.js'));
+  assert.ok(paths.includes('src/dist/custom.js'), 'only the root build dir is skipped');
+  assert.equal(paths.some((p) => p.includes('node_modules')), false);
+  assert.equal(paths.includes('dist'), false);
 });

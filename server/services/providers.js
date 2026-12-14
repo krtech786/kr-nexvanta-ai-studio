@@ -380,15 +380,21 @@ function offlinePlan(goal) {
     tasks: [
       {
         id: 'inspect',
-        title: 'Inspect workspace',
+        title: '[Research] Inspect workspace',
         prompt: `Inspect the workspace files for this goal and summarize the structure.\nGoal: ${cleanGoal}`,
         deps: [],
       },
       {
         id: 'notes',
-        title: 'Write project notes',
+        title: '[Development] Write project notes',
         prompt: `Create or update NOTES.md with the goal and current status.\nGoal: ${cleanGoal}`,
         deps: ['inspect'],
+      },
+      {
+        id: 'verify',
+        title: '[QA] Verify workspace state',
+        prompt: `List the workspace and confirm the expected files exist. Report exactly what was observed.\nGoal: ${cleanGoal}`,
+        deps: ['notes'],
       },
     ],
   };

@@ -1,78 +1,164 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
-import type { Approval, Workspace } from '../types';
+import type { Approval, TerminalChunk, TerminalJob, Workspace } from '../types';
 import { Icon } from '../components/Icon';
 import { Spinner } from '../ui';
 
 type Notify = (message: string, tone?: 'info' | 'good' | 'bad') => void;
 
-interface Line { id: number; kind: 'cmd' | 'out' | 'err' | 'meta' | 'approval'; text: string }
+interface Line { id: number; kind: 'cmd' | 'out' | 'err' | 'meta' | 'approval' | 'stdin'; text: string }
 
 const QUICK = ['git status --short', 'ls -la', 'git log --oneline -5'];
+const MAX_LINES = 1500;
 
 export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Workspace; notify: Notify; onChanged: () => void }) {
-  const [lines, setLines] = useState<Line[]>([{ id: 1, kind: 'meta', text: `Nexvanta shell · ${workspace.path}\nCommands run inside the workspace with a 30s timeout and a destructive-command denylist.` }]);
+  const [lines, setLines] = useState<Line[]>([{
+    id: 1,
+    kind: 'meta',
+    text: `Nexvanta shell · ${workspace.path}\nStreaming jobs with live output, stdin and cancellation. Commands run inside the workspace with a timeout and a destructive-command denylist.`,
+  }]);
   const [command, setCommand] = useState('');
   const [running, setRunning] = useState(false);
+  const [job, setJob] = useState<TerminalJob | null>(null);
   const [history, setHistory] = useState<string[]>([]);
   const [histIndex, setHistIndex] = useState(-1);
   const [pending, setPending] = useState<{ approval: Approval; command: string } | null>(null);
   const counter = useRef(2);
+  const lastSeq = useRef(0);
+  const source = useRef<EventSource | null>(null);
+  const openStreamRef = useRef<(jobId: string) => void>(() => {});
+  const finished = useRef(true);
+  const reconnectTimer = useRef<number | undefined>(undefined);
   const scroller = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [lines, running]);
 
-  const push = (kind: Line['kind'], text: string) => {
-    setLines((prev) => [...prev, { id: counter.current++, kind, text }]);
-  };
+  useEffect(() => () => {
+    source.current?.close();
+    window.clearTimeout(reconnectTimer.current);
+  }, []);
 
-  const execute = async (raw: string, approvalId?: string) => {
+  const push = useCallback((kind: Line['kind'], text: string) => {
+    setLines((prev) => {
+      const next = [...prev, { id: counter.current++, kind, text }];
+      return next.length > MAX_LINES ? next.slice(next.length - MAX_LINES) : next;
+    });
+  }, []);
+
+  // Merge consecutive stream chunks of the same kind so output is not split per read().
+  const appendChunk = useCallback((kind: Line['kind'], text: string) => {
+    if (!text) return;
+    setLines((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.kind === kind && last.text.length < 60_000) {
+        const merged = [...prev];
+        merged[merged.length - 1] = { ...last, text: last.text + text };
+        return merged;
+      }
+      return [...prev, { id: counter.current++, kind, text }];
+    });
+  }, []);
+
+  const openStream = useCallback((jobId: string) => {
+    source.current?.close();
+    const es = new EventSource(`/api/terminal/jobs/${jobId}/stream?after=${lastSeq.current}`);
+    source.current = es;
+
+    es.addEventListener('chunk', (event) => {
+      const chunk = JSON.parse((event as MessageEvent).data) as TerminalChunk;
+      lastSeq.current = Math.max(lastSeq.current, chunk.seq);
+      appendChunk(chunk.stream === 'stderr' ? 'err' : 'out', chunk.text);
+    });
+    es.addEventListener('exit', (event) => {
+      const info = JSON.parse((event as MessageEvent).data) as TerminalJob;
+      finished.current = true;
+      setJob(info);
+      setRunning(false);
+      push('meta', `[${info.status}] exit ${info.code ?? '?'} · ${info.duration_ms}ms${info.timed_out ? ' · timed out' : ''}${info.cancelled ? ' · cancelled' : ''}${info.truncated ? ' · output truncated' : ''}`);
+      es.close();
+      source.current = null;
+      onChanged();
+    });
+    es.addEventListener('error', () => {
+      // EventSource would silently reconnect from seq 0 and duplicate output. Reconnect
+      // ourselves from the last received chunk, and never after the job has finished.
+      es.close();
+      if (finished.current) return;
+      window.clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = window.setTimeout(() => openStreamRef.current(jobId), 1000);
+    });
+  }, [appendChunk, onChanged, push]);
+  openStreamRef.current = openStream;
+
+  const run = useCallback(async (raw: string, approvalId?: string) => {
     const cmd = raw.trim();
     if (!cmd || running) return;
     push('cmd', cmd);
     setRunning(true);
+    setJob(null);
+    finished.current = false;
+    lastSeq.current = 0;
     try {
-      const result = await api.terminal(workspace.id, cmd, approvalId);
-      if (result.stdout) push('out', result.stdout.replace(/\n$/, ''));
-      if (result.stderr) push('err', result.stderr.replace(/\n$/, ''));
-      push('meta', `exit ${result.code} · ${result.durationMs}ms${result.timedOut ? ' · timed out' : ''}${result.truncated ? ' · output truncated' : ''}`);
+      const started = await api.terminalStart(workspace.id, cmd, approvalId);
+      setJob(started);
       if (!approvalId) setHistory((h) => [cmd, ...h].slice(0, 100));
-      onChanged();
+      setPending(null);
+      openStream(started.id);
     } catch (err) {
+      setRunning(false);
+      finished.current = true;
       if (err instanceof ApiError && err.status === 428 && err.approval) {
         setPending({ approval: err.approval, command: cmd });
         push('approval', 'This command needs explicit approval before it can run.');
       } else {
         push('err', err instanceof Error ? err.message : 'Command failed');
       }
-    } finally {
-      setRunning(false);
     }
-  };
+  }, [openStream, push, running, workspace.id]);
 
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
     const value = command;
     setCommand('');
     setHistIndex(-1);
-    execute(value);
+    if (running && job?.status === 'running') {
+      if (!value) return;
+      try {
+        const result = await api.terminalInput(job.id, `${value}\n`);
+        push('stdin', `stdin → ${result.written} bytes`);
+      } catch (err) {
+        push('err', err instanceof Error ? err.message : 'Could not write to stdin');
+      }
+      return;
+    }
+    await run(value);
   };
 
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
+  const onKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
       const next = Math.min(history.length - 1, histIndex + 1);
       if (history[next] !== undefined) { setHistIndex(next); setCommand(history[next]); }
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
       const next = histIndex - 1;
       if (next < 0) { setHistIndex(-1); setCommand(''); }
       else { setHistIndex(next); setCommand(history[next] || ''); }
-    } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
-      e.preventDefault();
+    } else if (event.ctrlKey && event.key.toLowerCase() === 'l') {
+      event.preventDefault();
       setLines([]);
+    }
+  };
+
+  const cancel = async () => {
+    if (!job) return;
+    try {
+      await api.terminalCancel(job.id);
+      push('meta', 'Cancellation requested…');
+    } catch (err) {
+      push('err', err instanceof Error ? err.message : 'Cancel failed');
     }
   };
 
@@ -80,15 +166,8 @@ export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Wor
     if (!pending) return;
     try {
       await api.decide(pending.approval.id, approve, approve ? 'approved from terminal' : 'denied from terminal');
-      if (approve) {
-        const cmd = pending.command;
-        setPending(null);
-        await execute(cmd, pending.approval.id);
-      } else {
-        setPending(null);
-        push('meta', 'Command denied.');
-        notify('Command denied', 'info');
-      }
+      if (approve) await run(pending.command, pending.approval.id);
+      else { setPending(null); push('meta', 'Command denied.'); notify('Command denied', 'info'); }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Approval failed', 'bad');
     }
@@ -98,17 +177,22 @@ export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Wor
     <div className="card terminal-card">
       <div className="terminal-head">
         <div className="terminal-lights"><span /><span /><span /></div>
-        <div className="terminal-title"><Icon name="terminal" size={14} /> workspace shell</div>
-        <button className="icon-btn" title="Clear" onClick={() => setLines([])}><Icon name="trash" size={14} /></button>
+        <div className="terminal-title">
+          <Icon name="terminal" size={14} /> workspace shell
+          {running && <span className="term-live"><span className="spinner" /> {job?.status === 'running' ? 'streaming' : 'starting'}</span>}
+        </div>
+        {running
+          ? <button className="btn btn-ghost btn-xs" onClick={cancel}><Icon name="stop" size={12} /> Cancel</button>
+          : <button className="icon-btn" title="Clear" onClick={() => setLines([])}><Icon name="trash" size={14} /></button>}
       </div>
       <div className="terminal-output" ref={scroller}>
         {lines.map((line) => (
           <div key={line.id} className={`term-line term-${line.kind}`}>
             {line.kind === 'cmd' && <span className="term-prompt">$</span>}
+            {line.kind === 'stdin' && <span className="term-prompt">›</span>}
             <pre>{line.text}</pre>
           </div>
         ))}
-        {running && <div className="term-line term-meta"><Spinner label="running…" /></div>}
         {pending && (
           <div className="term-approval">
             <div>
@@ -124,20 +208,21 @@ export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Wor
         )}
       </div>
       <div className="terminal-quick">
-        {QUICK.map((cmd) => <button key={cmd} className="chip" onClick={() => execute(cmd)} disabled={running}>{cmd}</button>)}
+        {QUICK.map((cmd) => <button key={cmd} className="chip" onClick={() => run(cmd)} disabled={running}>{cmd}</button>)}
       </div>
       <form className="terminal-input" onSubmit={submit}>
-        <span className="term-prompt">$</span>
+        <span className="term-prompt">{running ? '›' : '$'}</span>
         <input
           value={command}
-          onChange={(e) => setCommand(e.target.value)}
+          onChange={(event) => setCommand(event.target.value)}
           onKeyDown={onKeyDown}
-          placeholder="Type a command"
+          placeholder={running ? 'Send a line to the running process' : 'Type a command'}
           autoComplete="off"
           spellCheck={false}
-          disabled={running}
         />
-        <button className="btn btn-primary btn-sm" disabled={running || !command.trim()}>{running ? <Spinner /> : <Icon name="send" size={14} />} Run</button>
+        <button className="btn btn-primary btn-sm" disabled={!command.trim()}>
+          {running ? <><Icon name="send" size={14} /> Send</> : <><Icon name="play" size={14} /> Run</>}
+        </button>
       </form>
     </div>
   );

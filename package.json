@@ -17,10 +17,12 @@
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env server/index.js",
     "test": "node --test --test-reporter=spec server/test/*.test.js",
+    "test:e2e": "playwright test",
     "test:perf": "node scripts/perf.mjs",
     "verify": "node scripts/verify.mjs",
     "audit:licenses": "node scripts/licenses.mjs",
     "android:check": "node scripts/android-check.mjs",
+    "rotate:key": "node --env-file-if-exists=.env scripts/rotate-key.mjs",
     "deploy": "node scripts/deploy.mjs"
   },
   "dependencies": {
@@ -38,6 +40,8 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/theme-one-dark": "^6.1.2",
     "@codemirror/view": "^6.44.3",
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",

@@ -68,6 +68,13 @@ export function SystemPanel({ workspace, overview, refreshKey, onChanged, notify
               <div className="kv"><span>Node</span><code>{info.runtime.node} · {info.runtime.platform}/{info.runtime.arch}</code></div>
               <div className="kv"><span>Uptime</span><code>{Math.floor(info.runtime.uptime_s / 60)}m</code></div>
               <div className="kv"><span>Data dir</span><code className="truncate">{info.data_dir}</code></div>
+              {info.security && (
+                <>
+                  <div className="kv"><span>Secrets at rest</span><code>{info.security.secrets_encryption}</code></div>
+                  <div className="kv"><span>Master key</span><code>{info.security.master_key_source}</code></div>
+                  <div className="kv"><span>Hardware-backed</span><code>{info.security.hardware_backed_key ? 'yes' : 'no (Keystore bridge not implemented)'}</code></div>
+                </>
+              )}
               <div className="kv"><span>Database</span><code>SQLite · WAL</code></div>
             </>
           ) : <div className="rail-empty pad">Loading…</div>}

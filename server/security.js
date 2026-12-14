@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import dns from 'node:dns/promises';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config } from './config.js';
 
@@ -177,13 +178,35 @@ export function checkCommand(command) {
   return { allowed: true, requiresApproval: false, reason: '' };
 }
 
+/**
+ * Environment for child processes. Secrets held by this process are never inherited implicitly:
+ * NEXVANTA_MASTER_KEY / NEXVANTA_AUTH_TOKEN are always removed, and TOKEN/SECRET/PASSWORD/API_KEY
+ * style variables are removed unless the caller passes them explicitly for a specific command.
+ * This keeps shell tools, git hooks and MCP-adjacent processes from reading studio credentials.
+ */
+const ALWAYS_SECRET_ENV = /^NEXVANTA_(MASTER_KEY|AUTH_TOKEN)$/i;
+const INHERITED_SECRET_ENV = /(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?)$/i;
+
+export function childEnv(extra = {}) {
+  const base = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (ALWAYS_SECRET_ENV.test(key)) continue;
+    if (INHERITED_SECRET_ENV.test(key) && !(key in extra)) continue;
+    base[key] = value;
+  }
+  const merged = { ...base, GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1', ...extra };
+  for (const key of Object.keys(merged)) if (ALWAYS_SECRET_ENV.test(key)) delete merged[key];
+  return merged;
+}
+
 export function runCommand(command, { cwd, timeoutMs = config.commandTimeoutMs, maxBytes = config.maxOutputBytes, env = {} } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     const child = spawn('/bin/sh', ['-lc', command], {
       cwd,
       detached: true,
-      env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: '0', NO_COLOR: '1' },
+      env: childEnv(env),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -228,12 +251,27 @@ export function redact(text) {
     .replace(/((?:api[_-]?key|token|secret|password)\s*[=:]\s*)["']?[^\s"',;]{8,}/gi, '$1***');
 }
 
-export function sha256(data) {
-  return cryptoHash(data);
+const SENSITIVE_KEYS = /^(api[_-]?key|token|secret|password|passwd|authorization|credentials?|private[_-]?key|access[_-]?token|refresh[_-]?token)$/i;
+
+/**
+ * Redact a structured value without corrupting it. Never regex a serialized JSON string:
+ * the generic secret pattern can consume escaped quotes and produce invalid JSON.
+ */
+export function redactDeep(value, depth = 0) {
+  if (depth > 8) return '[depth limited]';
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = SENSITIVE_KEYS.test(key) && item ? '***' : redactDeep(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
-import crypto from 'node:crypto';
-function cryptoHash(data) {
+export function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 

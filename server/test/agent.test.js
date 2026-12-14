@@ -18,12 +18,17 @@ test('offline agent run plans, executes tools, writes a report and verifies its 
   assert.equal(finished.status, 'completed', JSON.stringify(finished.tasks));
   assert.ok(finished.tasks.length >= 2);
   assert.ok(finished.tasks.every((task) => task.status === 'completed'));
+  const phases = new Set(finished.tasks.map((task) => task.phase));
+  assert.ok(phases.has('research'), `expected a research phase, got ${[...phases]}`);
+  assert.ok(phases.has('development'), `expected a development phase, got ${[...phases]}`);
+  assert.ok(phases.has('qa'), `expected a QA phase, got ${[...phases]}`);
 
   const notes = path.join(env.workspace.path, 'NOTES.md');
   assert.ok(fs.existsSync(notes), 'agent should have written NOTES.md');
   assert.match(fs.readFileSync(notes, 'utf8'), /launch checklist/);
   assert.match(finished.report || '', /Completion report/);
   assert.match(finished.report || '', /File changes/);
+  assert.match(finished.report || '', /Lifecycle coverage/);
 
   const reportPath = path.join(env.workspace.path, '.nexvanta', 'reports', `${session.id}.md`);
   assert.ok(fs.existsSync(reportPath));

@@ -44,9 +44,25 @@ Status is evidence-based. A milestone is only `done` when its tests ran in this 
 - Android: installable PWA + Capacitor config scaffold; APK build blocked by missing JDK/SDK
   (documented in `docs/ANDROID.md`).
 
-## M6 — Next (not started)
+## M6 — Final remediation (done where possible)
 
+- Streaming terminal jobs with stdin, live SSE output, cancellation and timeouts (no PTY).
+- Local-first transcription engine integration (`NEXVANTA_TRANSCRIBE_CMD`), approval-gated remote
+  fallback, honest 501 when no engine exists.
+- Agent lifecycle phases (Research → Architecture → Development → QA) in planning, prompts, task
+  metadata and reports.
+- Master key rotation with backup and atomic re-encryption; key-source reporting.
+- Git push hardening: main/master refused, clean tree required, pre-push test/build, approval
+  payload binding, ls-remote verification.
+- MCP config/env hardening and approval binding; preview symlink and upload content-type fixes;
+  structural journal redaction; secret-scrubbed child environments.
+- Browser E2E suite written and typechecked, **not runnable on this Android host**.
+
+## M7 — Next (blocked or not started)
+
+- Native APK shell + foreground Node service (blocked: no JDK/Android SDK/Gradle/ADB).
+- Android Keystore-wrapped master key (needs native bridge + device verification).
 - PTY-backed terminal (`node-pty`), full LSP, multi-window agents.
 - On-device model runtime (llama.cpp/MLC) behind the same provider interface.
-- Keystore bridge verified on a physical device.
-- Signed release pipeline with reproducible builds.
+- OCR, keyframe understanding, speaker diarization, and a bundled local STT model.
+- Signed release pipeline with reproducible builds and a hosted deployment with real credentials.

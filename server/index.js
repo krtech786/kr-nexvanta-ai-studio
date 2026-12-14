@@ -6,6 +6,7 @@ import { ensureOfflineProvider } from './services/providers.js';
 import { bootstrapDefaultWorkspace } from './services/workspaces.js';
 import { recoverInterruptedRuns } from './services/agent.js';
 import { stopAll } from './services/mcp.js';
+import { stopAllJobs } from './services/terminal-jobs.js';
 import { buildId } from './services/system.js';
 
 function bootstrap() {
@@ -52,6 +53,7 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`\n[${signal}] shutting down`);
   stopAll();
+  stopAllJobs();
   server.close(() => {
     try { closeDb(); } catch { /* ignore */ }
     process.exit(0);

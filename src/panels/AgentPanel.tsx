@@ -220,6 +220,7 @@ export function AgentPanel({ overview, refreshKey, onChanged, notify }: {
                   <details className={`task-row status-${task.status}`} key={task.id}>
                     <summary>
                       <span className="task-seq">{String(task.seq).padStart(2, '0')}</span>
+                      {task.phase && <span className={`phase-tag phase-${task.phase}`}>{task.phase}</span>}
                       <span className="task-title">{task.title}</span>
                       {task.attempts > 1 && <span className="task-attempts">try {task.attempts}</span>}
                       <StatusPill status={task.status} />

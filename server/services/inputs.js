@@ -6,10 +6,11 @@ import { getDb, now, parseJson } from '../db.js';
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
 import { stripHtml } from './tools.js';
-import { fetchLimited, HttpError, assertPublicUrl, redact, runCommand } from '../security.js';
-import { getProvider, chatWithProvider } from './providers.js';
+import { fetchLimited, HttpError, assertPublicUrl, isPrivateAddress, redact, runCommand } from '../security.js';
+import { getProvider } from './providers.js';
 import { getSecret, secretRef } from './secrets.js';
 import { assertApproved } from './approvals.js';
+import { getWorkspace } from './workspaces.js';
 
 const KINDS = new Set(['text', 'url', 'file', 'image', 'audio', 'video', 'pdf']);
 
@@ -177,29 +178,117 @@ export async function probeMedia(input) {
 export async function transcribeInput(input, { approvalId } = {}) {
   const file = getInput(input.id);
   if (!['audio', 'video'].includes(file.kind)) throw new HttpError(400, 'Only audio/video can be transcribed');
+
+  const local = await transcribeWithLocalEngine(file);
+  if (local) return local;
+
   const providerRow = getDb().prepare("SELECT * FROM providers WHERE kind='openai' AND enabled=1 ORDER BY priority ASC LIMIT 1").get();
-  if (!providerRow) throw new HttpError(501, 'Transcription requires an enabled OpenAI-compatible provider');
+  if (!providerRow) {
+    throw new HttpError(501,
+      'No transcription engine available. Configure a local engine with NEXVANTA_TRANSCRIBE_CMD (for example whisper.cpp), or add an OpenAI-compatible provider. No paid service is used without explicit approval.');
+  }
   const provider = getProvider(providerRow.id);
-  if (provider.paid) {
-    if (!approvalId) throw new HttpError(428, 'Paid transcription requires approval', { action: 'paid_provider' });
+  const localEndpoint = isLocalEndpoint(provider.base_url);
+  const workspace = getWorkspace(file.workspace_id);
+  if (provider.paid || !localEndpoint) {
+    if (provider.paid && workspace.settings?.allow_paid !== true) {
+      throw new HttpError(402, 'Workspace policy blocks paid providers. Enable paid usage in workspace settings first.');
+    }
+    if (!approvalId) {
+      throw new HttpError(428,
+        localEndpoint ? 'Using this provider for transcription requires approval' : 'Sending audio to a remote provider requires approval',
+        { provider: provider.name, local: localEndpoint, paid: provider.paid });
+    }
     assertApproved(file.workspace_id, approvalId, 'paid_provider');
   }
   const key = getSecret(secretRef(provider.id));
   if (!key) throw new HttpError(401, 'Provider key missing');
+
   const form = new FormData();
   form.append('file', new Blob([fs.readFileSync(file.stored_path)], { type: file.mime || 'audio/mpeg' }), file.name);
   form.append('model', process.env.NEXVANTA_TRANSCRIBE_MODEL || 'whisper-1');
+  form.append('response_format', 'verbose_json');
   const base = provider.base_url.replace(/\/+$/, '');
   const res = await fetch(`${base.endsWith('/v1') ? base : `${base}/v1`}/audio/transcriptions`, {
     method: 'POST', headers: { authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(180_000),
   });
   if (!res.ok) throw new HttpError(502, `Transcription failed: HTTP ${res.status}`);
   const data = await res.json();
-  const text = String(data.text || '').trim();
+  const text = formatTranscript(data);
+  if (!text) throw new HttpError(502, 'Transcription provider returned no text');
+  return saveTranscript(file, text, { engine: 'openai-compatible', provider: provider.name, model: process.env.NEXVANTA_TRANSCRIBE_MODEL || 'whisper-1' });
+}
+
+/**
+ * Local-first transcription. NEXVANTA_TRANSCRIBE_CMD must contain {input}; it is replaced with the
+ * shell-quoted audio path. Nothing leaves the device, so no approval is involved. Example:
+ *   NEXVANTA_TRANSCRIBE_CMD="whisper-cli -m ~/models/ggml-base.en.bin -f {input} -nt"
+ */
+async function transcribeWithLocalEngine(file) {
+  const template = process.env.NEXVANTA_TRANSCRIBE_CMD;
+  if (!template) return null;
+  if (!template.includes('{input}')) throw new HttpError(500, 'NEXVANTA_TRANSCRIBE_CMD must contain {input}');
+
+  let sourcePath = file.stored_path;
+  let temporary = null;
+  try {
+    if (file.kind === 'video') {
+      const ffmpeg = await runCommand('command -v ffmpeg >/dev/null 2>&1 && echo yes || echo no', { timeoutMs: 5000 });
+      if (!ffmpeg.stdout.trim().startsWith('yes')) {
+        throw new HttpError(501, 'Video transcription needs ffmpeg to extract audio. Install ffmpeg, or upload the audio track directly.');
+      }
+      temporary = path.join(paths.inputs, `${file.id}-audio.wav`);
+      const res = await runCommand(`ffmpeg -v error -y -i ${shellQuote(file.stored_path)} -vn -ac 1 -ar 16000 ${shellQuote(temporary)}`, { timeoutMs: 180_000 });
+      if (res.code !== 0) throw new HttpError(422, `Audio extraction failed: ${redact(res.stderr).slice(0, 300)}`);
+      sourcePath = temporary;
+    }
+
+    const command = template.split('{input}').join(shellQuote(sourcePath));
+    const result = await runCommand(command, { timeoutMs: 600_000 });
+    if (result.code !== 0) {
+      throw new HttpError(502, `Local transcription failed (exit ${result.code}): ${redact(result.stderr).slice(0, 400) || 'no output'}`);
+    }
+    const text = result.stdout.trim();
+    if (!text) throw new HttpError(502, 'Local transcription produced no text');
+    return saveTranscript(file, text, { engine: 'local-command' });
+  } finally {
+    if (temporary) { try { fs.rmSync(temporary, { force: true }); } catch { /* best effort */ } }
+  }
+}
+
+function saveTranscript(file, text, meta) {
   getDb().prepare('UPDATE inputs SET extracted_text=?, meta_json=? WHERE id=?')
-    .run(text, JSON.stringify({ ...file.meta, transcribed_at: now(), provider: provider.name }), file.id);
-  appendJournal(file.workspace_id, 'input.transcribed', 'provider', { input_id: file.id, chars: text.length });
+    .run(text, JSON.stringify({ ...file.meta, transcribed_at: now(), ...meta }), file.id);
+  appendJournal(file.workspace_id, 'input.transcribed', meta.engine === 'local-command' ? 'local' : 'provider', {
+    input_id: file.id, chars: text.length, engine: meta.engine,
+  });
+  emitWorkspaceEvent(file.workspace_id, 'input.created', { id: file.id, kind: file.kind, transcribed: true });
   return { ...getInput(file.id), text };
+}
+
+function formatTranscript(data) {
+  if (Array.isArray(data?.segments) && data.segments.length) {
+    return data.segments
+      .map((segment) => `[${clock(segment.start)} – ${clock(segment.end)}] ${String(segment.text || '').trim()}`)
+      .filter((line) => line.trim().length > 4)
+      .join('\n');
+  }
+  return String(data?.text || '').trim();
+}
+
+function clock(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(value / 60);
+  const rest = (value % 60).toFixed(1).padStart(4, '0');
+  return `${String(minutes).padStart(2, '0')}:${rest}`;
+}
+
+function isLocalEndpoint(raw) {
+  try {
+    const host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(host) || host.endsWith('.local')) return true;
+    return isPrivateAddress(host);
+  } catch { return false; }
 }
 
 function shellQuote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }

@@ -15,10 +15,21 @@ test('MCP stdio client requires approval, handshakes, lists and calls tools', as
     name: 'fake', command: process.execPath, args: [path.join(here, 'fixtures', 'fake-mcp.mjs')], env: {},
   });
   assert.equal(mcp.listServers(env.workspace)[0].name, 'fake');
+  assert.throws(() => mcp.addServer(env.workspace, { name: 'bad env', command: 'x' }), /Server name/);
+  assert.throws(() => mcp.addServer(env.workspace, { name: 'bad-env', command: 'x', env: { 'A B': 'x' } }), /environment variable name/);
 
   await assert.rejects(
     mcp.startServer(env.workspace, 'fake'),
     (err) => err instanceof ApprovalRequired && err.action === 'mcp_start',
+  );
+
+  const wrong = env.approvals.requestApproval({
+    workspaceId: env.workspace.id, action: 'mcp_start', payload: { name: 'another-server' },
+  });
+  env.approvals.decideApproval(wrong.id, { approve: true });
+  await assert.rejects(
+    mcp.startServer(env.workspace, 'fake', { approvalId: wrong.id }),
+    /different MCP server/,
   );
 
   const approval = env.approvals.requestApproval({

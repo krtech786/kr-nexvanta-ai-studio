@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { setup } from './helpers.js';
+
+const wav = () => {
+  const buffer = Buffer.alloc(64);
+  buffer.write('RIFF', 0);
+  buffer.write('WAVE', 8);
+  return buffer;
+};
 
 test('URL ingestion blocks loopback and cloud metadata addresses', async (t) => {
   const env = await setup('ssrf');
@@ -42,5 +51,68 @@ test('file ingestion detects images and dimensions, text and metadata', async (t
   wav.write('WAVE', 8);
   const audio = inputs.createFileInput(env.workspace, { buffer: wav, filename: 'voice.wav', mime: 'audio/wav' });
   assert.equal(audio.kind, 'audio');
-  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 501);
+  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 501 && /NEXVANTA_TRANSCRIBE_CMD/.test(err.message));
+});
+
+test('local transcription engine runs on-device, stores text and never needs approval', async (t) => {
+  const env = await setup('transcribe');
+  t.after(() => env.cleanup());
+  const inputs = await import('../services/inputs.js');
+
+  const script = path.join(env.dataDir, 'fake-whisper.sh');
+  fs.writeFileSync(script, '#!/bin/sh\nprintf "[00:00.0 – 00:01.5] hello from local\\n[00:01.5 – 00:03.0] second segment\\n"\n', { mode: 0o755 });
+  process.env.NEXVANTA_TRANSCRIBE_CMD = `sh ${script} {input}`;
+  t.after(() => { delete process.env.NEXVANTA_TRANSCRIBE_CMD; });
+
+  const audio = inputs.createFileInput(env.workspace, { buffer: wav(), filename: 'voice.wav', mime: 'audio/wav' });
+  const result = await inputs.transcribeInput(audio);
+  assert.match(result.text, /hello from local/);
+  assert.match(result.text, /second segment/);
+  assert.equal(result.meta.engine, 'local-command');
+  assert.ok(result.meta.transcribed_at);
+  const reread = inputs.getInput(audio.id);
+  assert.match(reread.text, /hello from local/);
+});
+
+test('a failing local engine is reported as an error, never as success', async (t) => {
+  const env = await setup('transcribe-fail');
+  t.after(() => env.cleanup());
+  const inputs = await import('../services/inputs.js');
+
+  const script = path.join(env.dataDir, 'broken-whisper.sh');
+  fs.writeFileSync(script, '#!/bin/sh\necho "model file missing" >&2\nexit 3\n', { mode: 0o755 });
+  process.env.NEXVANTA_TRANSCRIBE_CMD = `sh ${script} {input}`;
+  t.after(() => { delete process.env.NEXVANTA_TRANSCRIBE_CMD; });
+
+  const audio = inputs.createFileInput(env.workspace, { buffer: wav(), filename: 'voice.wav', mime: 'audio/wav' });
+  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 502 && /exit 3/.test(err.message));
+  assert.equal(inputs.getInput(audio.id).text, null);
+});
+
+test('a malformed local engine template is rejected explicitly', async (t) => {
+  const env = await setup('transcribe-template');
+  t.after(() => env.cleanup());
+  const inputs = await import('../services/inputs.js');
+  process.env.NEXVANTA_TRANSCRIBE_CMD = 'whisper-cli -m model.bin';
+  t.after(() => { delete process.env.NEXVANTA_TRANSCRIBE_CMD; });
+  const audio = inputs.createFileInput(env.workspace, { buffer: wav(), filename: 'voice.wav', mime: 'audio/wav' });
+  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 500 && /must contain \{input\}/.test(err.message));
+});
+
+test('remote or paid transcription requires workspace opt-in and an approval', async (t) => {
+  const env = await setup('transcribe-approval');
+  t.after(() => env.cleanup());
+  const inputs = await import('../services/inputs.js');
+  delete process.env.NEXVANTA_TRANSCRIBE_CMD;
+
+  env.providers.createProvider({
+    name: 'Remote Whisper', kind: 'openai', base_url: 'https://api.example.com/v1',
+    model: 'whisper-1', api_key: 'sk-test-abcdefghijklmnop', paid: true,
+  });
+  const audio = inputs.createFileInput(env.workspace, { buffer: wav(), filename: 'voice.wav', mime: 'audio/wav' });
+
+  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 402 && /Workspace policy/.test(err.message));
+
+  env.workspaces.updateWorkspace(env.workspace.id, { settings: { ...env.workspace.settings, allow_paid: true } });
+  await assert.rejects(inputs.transcribeInput(audio), (err) => err.status === 428 && /approval/i.test(err.message));
 });

@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import { getDb, now, tx } from '../db.js';
-import { stableStringify, redact } from '../security.js';
+import { stableStringify, redactDeep } from '../security.js';
 import { emitWorkspaceEvent } from '../events.js';
 
 const GENESIS = '0'.repeat(64);
 
 export function appendJournal(workspaceId, type, actor, payload = {}) {
-  const cleanPayload = JSON.parse(redact(JSON.stringify(payload ?? {})));
+  const cleanPayload = redactDeep(payload ?? {});
   const payloadJson = stableStringify(cleanPayload);
   return tx((db) => {
     const last = db.prepare('SELECT seq, hash FROM journal WHERE workspace_id = ? ORDER BY seq DESC LIMIT 1').get(workspaceId);

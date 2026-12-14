@@ -48,19 +48,48 @@ This is tamper-evident, not tamper-proof; SQLite file access already implies dev
 ## Agent loop
 
 1. `POST /api/workspaces/:id/sessions` with a goal and mode.
-2. Planner asks the routed provider for a JSON plan; malformed plans are repaired once, then the
-   deterministic planner is used. A plan is 1..n tasks with `id`, `title`, `prompt`, `deps`, `toolHints`.
-3. Ready tasks (deps complete) run in parallel up to `NEXVANTA_MAX_PARALLEL` (default 3). Each task
+2. Planner asks the routed provider for a JSON plan that follows the software lifecycle
+   (Research → Architecture → Development → QA where applicable); malformed plans fall back to a
+   deterministic phased plan. A plan is 1..8 tasks with `id`, `title`, `prompt`, `deps`.
+3. Each task carries a derived `phase` (`taskPhase`), which shapes its system prompt: research is
+   read-only fact gathering, architecture settles structure before broad edits, development
+   implements, QA must run real checks and may not claim an unexecuted pass.
+4. Ready tasks (deps complete) run in parallel up to `NEXVANTA_MAX_PARALLEL` (default 3). Each task
    gets a provider chat with tool definitions, executes tool calls in a bounded loop, and journals
    every step.
-4. Before the first write of a run, a checkpoint is created. Destructive tools and paid providers
+5. Before the first write of a run, a checkpoint is created. Destructive tools and paid providers
    need approvals and pause the task with `status=awaiting_approval`.
-5. On completion a markdown report is written to the workspace and stored on the session.
-6. Crash recovery: on boot, `running` tasks become `interrupted`; `POST .../resume` re-queues them
+6. On completion a markdown report with per-task phases and lifecycle coverage is written to the
+   workspace and stored on the session.
+7. Crash recovery: on boot, `running` tasks become `interrupted`; `POST .../resume` re-queues them
    from durable task rows. Nothing is reconstructed from chat memory.
 
 The built-in `offline-demo` provider implements a deterministic tool-use protocol so the entire loop
 is testable with no network and no budget.
+
+## Terminal jobs
+
+`server/services/terminal-jobs.js` runs commands as real `/bin/sh -lc` processes with piped
+stdin/stdout/stderr. Each job has a bounded stored output (512 KiB), a workspace-relative cwd,
+process-group cancellation, a timeout, and SSE streaming (`ready`/`chunk`/`exit`). stdin can be
+written while it runs, so line-oriented prompts work. It is deliberately **not a PTY**: no native
+pty module is available on this platform, and a PTY would undermine output caps and group kill.
+Full-screen TUI programs are therefore unsupported (documented limitation).
+
+## Inputs and transcription
+
+Text, URL, file, image, audio and video are ingested with signature detection, size caps, SHA-256
+metadata and SSRF checks for URLs. Transcription is local-first:
+
+1. `NEXVANTA_TRANSCRIBE_CMD` (must contain `{input}`) runs a local engine such as whisper.cpp. Video
+   is first demuxed to 16 kHz mono WAV with ffmpeg when available. No network, no approval.
+2. Otherwise an OpenAI-compatible `/v1/audio/transcriptions` endpoint is used. Remote endpoints
+   always require approval; paid ones also require workspace opt-in.
+3. With neither, the API returns `501` with setup guidance. A transcript is stored only when text
+   was actually produced.
+
+OCR, keyframe understanding and speaker diarization are not implemented; they require engines that
+are absent from this environment.
 
 ## Provider routing
 

@@ -1,6 +1,6 @@
 import type {
   Approval, Checkpoint, CheckpointDiff, InputItem, JournalEntry, McpServer, Overview,
-  Provider, Session, SystemInfo, Workspace, GitStatus, FileEntry,
+  Provider, Session, SystemInfo, Workspace, GitStatus, FileEntry, TerminalJob,
 } from './types';
 
 export class ApiError extends Error {
@@ -88,6 +88,14 @@ export const api = {
     request<{ command: string; code: number; stdout: string; stderr: string; timedOut: boolean; durationMs: number; truncated: boolean }>(
       `/workspaces/${id}/terminal`, { method: 'POST', body: JSON.stringify({ command, approvalId }) },
     ),
+  terminalStart: (id: string, command: string, approvalId?: string) =>
+    request<TerminalJob>(`/workspaces/${id}/terminal/jobs`, { method: 'POST', body: JSON.stringify({ command, approvalId }) }),
+  terminalJobs: (id: string) => request<TerminalJob[]>(`/workspaces/${id}/terminal/jobs`),
+  terminalJob: (jobId: string) => request<TerminalJob>(`/terminal/jobs/${jobId}`),
+  terminalInput: (jobId: string, data: string) =>
+    request<{ written: number }>(`/terminal/jobs/${jobId}/input`, { method: 'POST', body: JSON.stringify({ data }) }),
+  terminalCancel: (jobId: string) =>
+    request<TerminalJob>(`/terminal/jobs/${jobId}/cancel`, { method: 'POST', body: '{}' }),
 
   gitStatus: (id: string) => request<GitStatus>(`/workspaces/${id}/git/status`),
   gitDiff: (id: string) => request<{ diff: string; stat: string }>(`/workspaces/${id}/git/diff`),
@@ -95,7 +103,9 @@ export const api = {
   gitLog: (id: string) => request<{ hash: string; author: string; date: string; subject: string }[]>(`/workspaces/${id}/git/log`),
   gitInit: (id: string) => request<{ initialized: boolean }>(`/workspaces/${id}/git/init`, { method: 'POST', body: '{}' }),
   gitPush: (id: string, approvalId?: string, remote = 'origin', branch?: string) =>
-    request<{ pushed: boolean; verified: boolean; head: string; remote_head: string }>(`/workspaces/${id}/git/push`, { method: 'POST', body: JSON.stringify({ approvalId, remote, branch }) }),
+    request<{ pushed: boolean; command_ok: boolean; verified: boolean; head: string; remote_head: string | null; checks: { ran: { name: string; code: number }[]; skipped?: string } }>(
+      `/workspaces/${id}/git/push`, { method: 'POST', body: JSON.stringify({ approvalId, remote, branch }) },
+    ),
   createGitHubRepo: (id: string, approvalId: string | undefined, name: string, privateRepo: boolean) =>
     request<{ created: boolean; verified: boolean; repo: { url?: string } | null }>(`/workspaces/${id}/git/github`, { method: 'POST', body: JSON.stringify({ approvalId, name, private: privateRepo }) }),
   githubStatus: () => request<{ configured: boolean; authenticated: boolean; login?: string | null; error?: string | null }>('/github/status'),

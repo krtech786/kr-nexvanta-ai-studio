@@ -30,3 +30,7 @@ android/local.properties
 coverage/
 test-results/
 playwright-report/
+e2e-report/
+blob-report/
+.playwright/
+data-e2e/

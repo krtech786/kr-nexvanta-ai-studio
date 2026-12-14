@@ -27,9 +27,14 @@ actions require a separate, explicit approval record created through the API.
 | Destructive commands | Hard denylist for root/home recursive delete, `mkfs`, raw device writes, fork bombs, power control. | `server/security.js` |
 | External actions | Approval required for `sudo`, `git push`, hard resets, forced cleans, publishing, remote-script piping, container/IaC tools, recursive deletes, deploy/release. | `server/security.js` |
 | SSRF | URL ingestion and provider discovery block loopback, private, link-local, CGNAT and cloud-metadata addresses, including after redirects. Local providers are opt-in. | `server/security.js` |
-| Credentials | API keys and GitHub tokens are AES-256-GCM encrypted; the API never returns them. Key is a random `0600` file or `NEXVANTA_MASTER_KEY` (base64 32 bytes). | `server/services/secrets.js` |
-| Approvals | Paid providers, pushes, repo creation, MCP starts, transcription and gated commands create single-use approval rows that expire on decision. | `server/services/approvals.js` |
-| Journal | Append-only SHA-256 hash chain; `GET .../journal/verify` recomputes it and reports the first broken entry. | `server/services/journal.js` |
+| Credentials | API keys and GitHub tokens are AES-256-GCM encrypted; the API never returns them. Key is a random `0600` file or `NEXVANTA_MASTER_KEY` (base64 32 bytes). `pnpm rotate:key` re-encrypts all secrets atomically with a backup. | `server/services/secrets.js`, `scripts/rotate-key.mjs` |
+| Child processes | `NEXVANTA_MASTER_KEY`/`NEXVANTA_AUTH_TOKEN` are always removed from child environments; secret-shaped variables (tokens, passwords, API keys) are stripped unless explicitly passed for one command. | `server/security.js` (`childEnv`) |
+| Approvals | Gated actions create approval rows; call sites bind them to the exact payload (command text, branch/remote, MCP server name) and reject mismatches. | `server/services/approvals.js`, `terminal.js`, `git.js`, `mcp.js` |
+| Journal | Append-only SHA-256 hash chain; `GET .../journal/verify` recomputes it. Payloads are redacted structurally (`redactDeep`), never by regex over serialized JSON, which previously could corrupt a payload. | `server/services/journal.js`, `server/security.js` |
+| Preview isolation | Preview documents are served with a CSP `sandbox` (opaque origin, so they cannot call the API), paths cannot be hidden/internal, and symlinks are realpath-checked against the workspace. | `server/routes/api.js` |
+| Uploaded media | Input files are served with an allowlisted inline type only; anything else is `application/octet-stream` + attachment, with CSP sandbox and `nosniff`. | `server/routes/api.js` |
+| Git publishing | Push refuses `main`/`master`, requires a clean tree, runs the workspace's `test`/`build` when present, and only reports `pushed` after `ls-remote` matches local HEAD. | `server/services/git.js` |
+| MCP config | `.nexvanta/mcp.json` is `0600`; env names/values and args are validated and size-capped; start approvals are bound to the server name. | `server/services/mcp.js` |
 | Prompt injection | Fetched pages and repository text are stored as inputs/tool output, never merged into system instructions. Tool results are bounded and labelled. | `server/services/inputs.js`, `agent.js` |
 | Rate limiting | 900 API requests/minute per client address; SSE and long-running jobs excluded. | `server/app.js` |
 | Output hygiene | Logs and API error details redact `sk-`, GitHub, AWS and bearer-style secrets. | `server/security.js` |
@@ -51,8 +56,9 @@ actions require a separate, explicit approval record created through the API.
   exposing the service.
 - **The Node-only key file is not hardware-backed.** On Android, the intended design is for the
   native shell to wrap the master key with Android Keystore. That bridge is **not implemented or
-  verified** in this repository; see `docs/ANDROID.md`. Until then, the key file is protected by
-  filesystem permissions and full-disk encryption only.
+  verified** in this repository; `/api/system` reports `hardware_backed_key: false`. Until then,
+  the key file is protected by filesystem permissions and full-disk encryption only. Rotation is
+  supported (`pnpm rotate:key`), but secure erasure of old flash pages cannot be guaranteed.
 - **The preview server is sandboxed in the browser** (`sandbox="allow-scripts allow-forms …"`) but
   is not a security boundary against the workspace's own code. Preview is served read-only.
 - **No dependency is trusted permanently.** `pnpm audit:licenses` is part of the release checklist;
@@ -69,9 +75,13 @@ who can reach it.
 ## Release checklist
 
 ```bash
-pnpm test            # 18 backend tests
+pnpm test            # 32 backend tests
+pnpm typecheck       # UI + E2E suite types
 pnpm audit:licenses  # permissive-only licence inventory
-pnpm verify          # tests + build + boot + API smoke with throwaway data
+pnpm verify          # tests + typecheck + build + boot + API smoke with throwaway data
 pnpm test:perf       # measured local latency budgets
 pnpm android:check   # honest PWA vs native status
 ```
+
+Browser E2E (`pnpm test:e2e`) is part of the checklist only on a host where Playwright can install
+Chromium; it is blocked on this Android host.

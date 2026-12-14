@@ -5,7 +5,8 @@ import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
 import { HttpError, safeJoin, sha256 } from '../security.js';
 
-const SKIP = new Set(['.git', '.nexvanta', 'node_modules', 'dist', '.vite', 'coverage']);
+const ALWAYS_SKIP = new Set(['.git', '.nexvanta', 'node_modules']);
+const ROOT_SKIP = new Set(['dist', '.vite', 'coverage']);
 
 export function listFiles(workspace, { dir = '.', depth = 4 } = {}) {
   const root = workspace.path;
@@ -22,7 +23,8 @@ export function listFiles(workspace, { dir = '.', depth = 4 } = {}) {
     entries.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1));
     for (const entry of entries) {
       if (out.length >= config.maxFileTreeEntries) break;
-      if (SKIP.has(entry.name) && level === 0) continue;
+      if (ALWAYS_SKIP.has(entry.name)) continue;
+      if (level === 0 && ROOT_SKIP.has(entry.name)) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       const abs = path.join(absDir, entry.name);
       if (entry.isSymbolicLink()) {
