@@ -203,7 +203,7 @@ export function childEnv(extra = {}) {
 export function runCommand(command, { cwd, timeoutMs = config.commandTimeoutMs, maxBytes = config.maxOutputBytes, env = {} } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
-    const child = spawn('/bin/sh', ['-lc', command], {
+    const child = spawn('/bin/sh', ['-c', command], {
       cwd,
       detached: true,
       env: childEnv(env),

@@ -85,8 +85,8 @@ async function main() {
   }
 
   run('Backend test suite', process.execPath, ['--test', '--test-reporter=spec', ...fs.readdirSync(path.join(ROOT, 'server/test')).filter((f) => f.endsWith('.test.js')).sort().map((f) => path.join('server/test', f))]);
-  run('TypeScript typecheck', 'pnpm', ['typecheck']);
-  run('Production build', 'pnpm', ['build']);
+  run('TypeScript typecheck', 'npm', ['run', 'typecheck']);
+  run('Production build', 'npm', ['run', 'build']);
 
   const dist = path.join(ROOT, 'dist');
   step('Build output exists', fs.existsSync(path.join(dist, 'index.html')) && fs.existsSync(path.join(dist, 'sw.js')));
