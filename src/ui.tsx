@@ -9,7 +9,7 @@ export function StatusPill({ status }: { status: string }) {
 export function statusTone(status: string) {
   if (['completed', 'ok', 'approved', 'active', 'verified', 'connected'].includes(status)) return 'good';
   if (['failed', 'error', 'denied', 'cancelled', 'blocked'].includes(status)) return 'bad';
-  if (['running', 'planning', 'pending', 'interrupted'].includes(status)) return 'warn';
+  if (['running', 'planning', 'pending', 'interrupted', 'paused', 'recovering'].includes(status)) return 'warn';
   if (['awaiting_approval'].includes(status)) return 'accent';
   return 'mute';
 }
@@ -111,6 +111,30 @@ export function Markdown({ text }: { text: string }) {
   flushTable();
   if (code) out.push(<pre className="md-code" key={`c-${out.length}`}>{code.join('\n')}</pre>);
   return <div className="markdown">{out}</div>;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through to the legacy path */ }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.top = '0';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export function bytes(n: number) {

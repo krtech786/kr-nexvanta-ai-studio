@@ -8,6 +8,14 @@ import { masterKeySource } from './secrets.js';
 
 let cachedBuildId = null;
 
+export function engineVersion() {
+  try {
+    const file = path.join(ROOT, 'version.txt');
+    if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim() || null;
+  } catch { /* workspace dev layout has no version.txt */ }
+  return null;
+}
+
 export function buildId() {
   if (process.env.NEXVANTA_BUILD_ID) return process.env.NEXVANTA_BUILD_ID;
   if (cachedBuildId) return cachedBuildId;

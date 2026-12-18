@@ -13,6 +13,7 @@ import { api } from '../api';
 import type { FileEntry, Workspace } from '../types';
 import { Icon } from '../components/Icon';
 import { bytes, Spinner } from '../ui';
+import { loadState, removeState, saveState } from '../persistence';
 
 type Notify = (message: string, tone?: 'info' | 'good' | 'bad') => void;
 
@@ -97,10 +98,12 @@ export function EditorPanel({ workspace, refreshKey, onChanged, notify }: {
     setError(null);
     try {
       const file = await api.readFile(workspace.id, path);
+      const dirty = loadState<string | null>(`editor.dirty.${workspace.id}.${path}`, null);
       setOpenPath(path);
-      setContent(file.content);
+      setContent(dirty !== null ? dirty : file.content);
       setOriginal(file.content);
       setConfirmDelete(false);
+      saveState(`editor.open.${workspace.id}`, path);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not open file');
     } finally {
@@ -108,11 +111,32 @@ export function EditorPanel({ workspace, refreshKey, onChanged, notify }: {
     }
   };
 
+  // Reopen the last file of this workspace after a reload or process death.
+  const restoredWorkspace = useRef<string | null>(null);
+  useEffect(() => {
+    if (restoredWorkspace.current === workspace.id) return;
+    restoredWorkspace.current = workspace.id;
+    const savedPath = loadState<string | null>(`editor.open.${workspace.id}`, null);
+    if (savedPath) open(savedPath);
+    // open is intentionally not a dependency: it only depends on workspace.id at restore time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace.id]);
+
+  // Keep unsaved edits durable without writing to the workspace.
+  useEffect(() => {
+    if (!openPath || content === original) return;
+    const timer = window.setTimeout(() => {
+      if (content.length <= 256_000) saveState(`editor.dirty.${workspace.id}.${openPath}`, content);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [content, original, openPath, workspace.id]);
+
   const save = async () => {
     if (!openPath || saving) return;
     setSaving(true);
     try {
       await api.writeFile(workspace.id, openPath, content);
+      removeState(`editor.dirty.${workspace.id}.${openPath}`);
       setOriginal(content);
       notify(`Saved ${openPath}`, 'good');
       onChanged();
@@ -146,6 +170,8 @@ export function EditorPanel({ workspace, refreshKey, onChanged, notify }: {
     if (!openPath) return;
     try {
       await api.deleteFile(workspace.id, openPath);
+      removeState(`editor.dirty.${workspace.id}.${openPath}`);
+      removeState(`editor.open.${workspace.id}`);
       notify(`Deleted ${openPath}`, 'info');
       setOpenPath(null);
       setConfirmDelete(false);

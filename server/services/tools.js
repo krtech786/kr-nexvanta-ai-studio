@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { config } from '../config.js';
 import { getDb, now } from '../db.js';
 import { appendJournal } from './journal.js';
@@ -9,6 +10,12 @@ import {
   HttpError, ApprovalRequired, checkCommand, runCommand, fetchLimited,
   safeJoin, redact, sha256, stableStringify,
 } from '../security.js';
+import {
+  BLOCKED_READ_ONLY_POLICY, SHELL_COMMANDS_DISABLED, WORKSPACE_UNAVAILABLE,
+  isSafeReadOnlyCommand, resolveExecutionMode,
+} from './intent.js';
+
+export const READ_ONLY_TOOL_NAMES = new Set(['list_files', 'read_file', 'git_status', 'git_diff', 'fetch_url']);
 
 export const TOOL_SPECS = [
   {
@@ -114,7 +121,168 @@ export const TOOL_SPECS = [
   },
 ];
 
+/** Exact names advertised to providers and accepted by the dispatcher. Never fuzzy-matched. */
+export const REGISTERED_TOOL_NAMES = new Set(TOOL_SPECS.map((spec) => spec.function.name));
+const TOOL_SCHEMAS = new Map(TOOL_SPECS.map((spec) => [spec.function.name, spec.function.parameters || {}]));
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !Buffer.isBuffer(value);
+}
+
+function argumentTypeError(def, value) {
+  const type = def?.type;
+  if (type === 'string') return typeof value === 'string' ? null : 'must be a string';
+  if (type === 'integer') return Number.isInteger(value) ? null : 'must be an integer';
+  if (type === 'number') return typeof value === 'number' && Number.isFinite(value) ? null : 'must be a number';
+  if (type === 'boolean') return typeof value === 'boolean' ? null : 'must be a boolean';
+  if (type === 'array') return Array.isArray(value) ? null : 'must be an array';
+  if (type === 'object') return isPlainObject(value) ? null : 'must be an object';
+  return null;
+}
+
+/**
+ * Strictly validate provider-supplied tool arguments against the advertised JSON schema.
+ * Unknown keys are rejected so a model cannot smuggle instructions past the dispatcher.
+ */
+export function validateToolArguments(name, rawArgs) {
+  const schema = TOOL_SCHEMAS.get(name);
+  if (!schema) return { ok: false, reason: `Tool "${name}" is not registered` };
+  let args = rawArgs;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { return { ok: false, reason: `Arguments for ${name} are not valid JSON` }; }
+  }
+  if (!isPlainObject(args)) return { ok: false, reason: `Arguments for ${name} must be a JSON object` };
+  const properties = schema.properties || {};
+  for (const key of Object.keys(args)) {
+    if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+      return { ok: false, reason: `Argument "${key}" is not allowed for ${name}` };
+    }
+  }
+  for (const key of schema.required || []) {
+    if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === '' || args[key] === null) {
+      return { ok: false, reason: `Argument "${key}" is required for ${name}` };
+    }
+  }
+  for (const [key, def] of Object.entries(properties)) {
+    if (!Object.prototype.hasOwnProperty.call(args, key)) continue;
+    const problem = argumentTypeError(def, args[key]);
+    if (problem) return { ok: false, reason: `Argument "${key}" for ${name} ${problem}` };
+    if (def.type === 'integer' || def.type === 'number') {
+      if (Number.isFinite(def.minimum) && args[key] < def.minimum) {
+        return { ok: false, reason: `Argument "${key}" for ${name} must be >= ${def.minimum}` };
+      }
+      if (Number.isFinite(def.maximum) && args[key] > def.maximum) {
+        return { ok: false, reason: `Argument "${key}" for ${name} must be <= ${def.maximum}` };
+      }
+    }
+  }
+  return { ok: true, args, arguments: JSON.stringify(args) };
+}
+
+/**
+ * Parse one OpenAI-compatible tool call (the shape Groq returns) without guessing or
+ * rewriting tool names. An unregistered name is always rejected, never mapped.
+ */
+export function validateToolCall(call) {
+  const fn = call?.function && typeof call.function === 'object' ? call.function : call;
+  const name = fn?.name;
+  if (typeof name !== 'string' || !name || name !== name.trim()) {
+    return { ok: false, name: typeof name === 'string' ? name : '', reason: 'Tool call is missing a valid name' };
+  }
+  if (!REGISTERED_TOOL_NAMES.has(name)) {
+    return { ok: false, name, reason: `Tool "${name}" is not registered` };
+  }
+  const checked = validateToolArguments(name, fn.arguments ?? {});
+  if (!checked.ok) return { ok: false, name, reason: checked.reason };
+  return {
+    ok: true, name, args: checked.args, arguments: checked.arguments,
+    id: typeof call?.id === 'string' && call.id ? call.id : null,
+  };
+}
+
 const MAX_TOOL_RESULT = 24_000;
+
+function toolResultText(serialized) {
+  return serialized.length > MAX_TOOL_RESULT
+    ? `${serialized.slice(0, MAX_TOOL_RESULT)}\n… truncated (${serialized.length} bytes total)`
+    : serialized;
+}
+
+function workspaceUnavailableError() {
+  return new HttpError(404, WORKSPACE_UNAVAILABLE);
+}
+
+function resolveToolExecutionMode(context) {
+  const workspace = context?.workspace;
+  if (!workspace?.id || !workspace?.path) throw workspaceUnavailableError();
+
+  let workspaceRow;
+  try {
+    workspaceRow = getDb().prepare('SELECT id, path FROM workspaces WHERE id = ?').get(workspace.id);
+  } catch {
+    throw workspaceUnavailableError();
+  }
+  if (!workspaceRow) throw workspaceUnavailableError();
+  // Always execute against the durable workspace path for this ID, never a caller-substituted path.
+  context.workspace = { ...workspace, path: workspaceRow.path };
+
+  let sessionRow = null;
+  if (context.sessionId) {
+    try {
+      sessionRow = getDb().prepare('SELECT id, workspace_id, mode, goal FROM sessions WHERE id = ?').get(context.sessionId) || null;
+    } catch {
+      sessionRow = null;
+    }
+    if (sessionRow && sessionRow.workspace_id !== workspace.id) throw workspaceUnavailableError();
+  }
+
+  const databaseExecution = sessionRow
+    ? resolveExecutionMode({ mode: sessionRow.mode, goal: sessionRow.goal })
+    : null;
+  const explicitMode = context.readOnly === true
+    ? 'readonly'
+    : context.executionMode || context.mode || '';
+  const explicitExecution = resolveExecutionMode({ mode: explicitMode, goal: context.goal || context.intent || '' });
+
+  const noShell = Boolean(databaseExecution?.noShell || explicitExecution?.noShell);
+  if (databaseExecution?.restricted || explicitExecution.restricted) {
+    return {
+      kind: databaseExecution?.kind && databaseExecution.kind !== 'write' ? databaseExecution.kind : explicitExecution.kind,
+      restricted: true,
+      requestedMode: explicitExecution.requestedMode,
+      noShell,
+    };
+  }
+  if (databaseExecution) return { ...databaseExecution, noShell };
+  if (explicitExecution.kind !== 'write') return { ...explicitExecution, noShell };
+  return { kind: 'write', restricted: false, requestedMode: explicitExecution.requestedMode || 'autonomous', noShell };
+}
+
+function assertReadOnlyToolAllowed(workspace, execution, name, args, context) {
+  if (execution?.noShell && name === 'run_command') {
+    appendJournal(workspace.id, 'tool.blocked_shell', 'agent', {
+      tool: name,
+      reason: 'user forbade shell commands',
+      session_id: context.sessionId || null,
+      task_id: context.taskId || null,
+      command: String(args.command || '').slice(0, 300),
+    });
+    throw new HttpError(403, SHELL_COMMANDS_DISABLED);
+  }
+  if (!execution?.restricted) return;
+  const command = name === 'run_command' ? String(args.command || '') : '';
+  const allowed = READ_ONLY_TOOL_NAMES.has(name)
+    || (name === 'run_command' && isSafeReadOnlyCommand(command));
+  if (allowed) return;
+  appendJournal(workspace.id, 'tool.blocked_read_only', 'agent', {
+    tool: name,
+    session_id: context.sessionId || null,
+    task_id: context.taskId || null,
+    intent_kind: execution.kind,
+    ...(name === 'run_command' ? { command: command.slice(0, 300) } : {}),
+  });
+  throw new HttpError(403, BLOCKED_READ_ONLY_POLICY);
+}
 
 export async function executeTool(context, name, rawArgs, { approvalId = null, actor = 'agent' } = {}) {
   const { workspace } = context;
@@ -123,6 +291,32 @@ export async function executeTool(context, name, rawArgs, { approvalId = null, a
     try { args = JSON.parse(args); } catch { throw new HttpError(400, `Arguments for ${name} are not valid JSON`); }
   }
   args = args || {};
+  const sessionId = context.sessionId;
+  const execution = resolveToolExecutionMode(context);
+  assertReadOnlyToolAllowed(workspace, execution, name, args, context);
+  if (REGISTERED_TOOL_NAMES.has(name)) {
+    const checked = validateToolArguments(name, args);
+    if (!checked.ok) throw new HttpError(400, checked.reason);
+    args = checked.args;
+  }
+  const argsJson = stableStringify(args);
+  const argsHash = sha256(argsJson);
+
+  // Idempotency: a previously successful identical tool call in this session is replayed from
+  // the durable ledger instead of executed a second time. This covers both repeated tasks and
+  // resume/recovery. Failed calls are never recorded, so genuine retries still work.
+  if (sessionId && workspace?.id) {
+    const prior = getDb().prepare(
+      "SELECT result_json FROM tool_executions WHERE workspace_id=? AND session_id=? AND tool=? AND args_hash=? AND status='ok'",
+    ).get(workspace.id, sessionId, name, argsHash);
+    if (prior) {
+      appendJournal(workspace.id, 'tool.duplicate_skipped', actor, {
+        tool: name, args_hash: argsHash, session_id: sessionId, task_id: context.taskId || null,
+      });
+      return { result: JSON.parse(prior.result_json), text: toolResultText(prior.result_json), skipped: true };
+    }
+  }
+
   const started = Date.now();
   let result;
   try {
@@ -141,6 +335,14 @@ export async function executeTool(context, name, rawArgs, { approvalId = null, a
     throw err;
   }
   const serialized = stableStringify(result);
+  if (sessionId && workspace?.id) {
+    getDb().prepare(
+      `INSERT OR IGNORE INTO tool_executions
+         (id, workspace_id, session_id, task_id, tool, args_hash, args_json, result_json, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?)`,
+    ).run(crypto.randomUUID(), workspace.id, sessionId, context.taskId || null,
+      name, argsHash, argsJson, serialized, now());
+  }
   appendJournal(workspace.id, 'tool.call', actor, {
     tool: name,
     args: summarizeArgs(args),
@@ -149,10 +351,7 @@ export async function executeTool(context, name, rawArgs, { approvalId = null, a
     duration_ms: Date.now() - started,
     ...(result.approval_id ? { approval_id: result.approval_id } : {}),
   });
-  const text = serialized.length > MAX_TOOL_RESULT
-    ? `${serialized.slice(0, MAX_TOOL_RESULT)}\n… truncated (${serialized.length} bytes total)`
-    : serialized;
-  return { result, text };
+  return { result, text: toolResultText(serialized) };
 }
 
 function summarizeArgs(args) {

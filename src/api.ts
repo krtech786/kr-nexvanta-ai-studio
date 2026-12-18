@@ -1,6 +1,9 @@
 import type {
-  Approval, Checkpoint, CheckpointDiff, InputItem, JournalEntry, McpServer, Overview,
-  Provider, Session, SystemInfo, Workspace, GitStatus, FileEntry, TerminalJob,
+  Approval, ChatConversation, ChatDetail, Checkpoint, CheckpointDiff, InputItem, JournalEntry, McpServer, MediaAnalysis, MemoryItem, MemorySnapshot, Overview,
+  ProjectState, Provider, Session, SystemInfo, Workspace, GitStatus, FileEntry, TerminalJob,
+  RepositoryConnection, RepositorySearchResponse, RepositoryAnalysis, RepositoryAnalysisList,
+  RepositorySyncRun, RepositorySyncStatus, RepositoryBranches, RepositoryCompare, RepositoryFileDiff,
+  RepositoryCommit, OAuthProviderInfo, OAuthConnection, OAuthStartResponse,
 } from './types';
 
 export class ApiError extends Error {
@@ -15,11 +18,24 @@ export class ApiError extends Error {
   }
 }
 
+function getAuthToken(): string | null {
+  try {
+    const meta = document.querySelector('meta[name="nexvanta-auth-token"]');
+    if (meta) {
+      const token = meta.getAttribute('content');
+      if (token && token.trim()) return token.trim();
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getAuthToken();
   const res = await fetch(`/api${path}`, {
     ...init,
     headers: {
       ...(init.body ? { 'content-type': 'application/json' } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(init.headers || {}),
     },
   });
@@ -67,11 +83,21 @@ export const api = {
 
   sessions: (id: string) => request<Session[]>(`/workspaces/${id}/sessions`),
   session: (sessionId: string) => request<Session>(`/sessions/${sessionId}`),
-  createSession: (id: string, goal: string, title?: string) =>
-    request<Session>(`/workspaces/${id}/sessions`, { method: 'POST', body: JSON.stringify({ goal, title }) }),
+  createSession: (id: string, goal: string, title?: string, inputIds: string[] = [], providerId?: string) =>
+    request<Session>(`/workspaces/${id}/sessions`, { method: 'POST', body: JSON.stringify({ goal, title, inputIds, ...(providerId ? { providerId } : {}) }) }),
   resumeSession: (sessionId: string) => request<Session>(`/sessions/${sessionId}/resume`, { method: 'POST', body: '{}' }),
+  pauseSession: (sessionId: string) => request<Session>(`/sessions/${sessionId}/pause`, { method: 'POST', body: '{}' }),
   cancelSession: (sessionId: string) => request<Session>(`/sessions/${sessionId}/cancel`, { method: 'POST', body: '{}' }),
   report: (sessionId: string) => request<{ session_id: string; status: string; report: string }>(`/sessions/${sessionId}/report`),
+
+  chatConversations: (id: string) => request<ChatConversation[]>(`/workspaces/${id}/chat/conversations`),
+  createChatConversation: (id: string, payload: { title?: string; language?: string } = {}) =>
+    request<ChatDetail>(`/workspaces/${id}/chat/conversations`, { method: 'POST', body: JSON.stringify(payload) }),
+  chatConversation: (id: string) => request<ChatDetail>(`/chat/conversations/${id}`),
+  postChatMessage: (id: string, payload: { content: string; inputIds?: string[]; language?: string }) =>
+    request<{ conversation: ChatConversation; message: { id: number; role: string; content: string; meta: Record<string, unknown>; created_at: string }; user_message: { id: number; role: string; content: string; meta: Record<string, unknown>; created_at: string } }>(
+      `/chat/conversations/${id}/messages`, { method: 'POST', body: JSON.stringify(payload) },
+    ),
 
   approvals: (id: string, status?: string) => request<Approval[]>(`/workspaces/${id}/approvals${status ? `?status=${status}` : ''}`),
   decide: (approvalId: string, approve: boolean, note = '') =>
@@ -133,9 +159,156 @@ export const api = {
     if (!res.ok) throw new ApiError(res.status, body.error || 'Upload failed', body.details, body.approval);
     return body as InputItem;
   },
+  uploadInputWithProgress: (id: string, file: File, onProgress?: (percent: number) => void) => new Promise<InputItem>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const query = new URLSearchParams({ filename: file.name, mime: file.type || 'application/octet-stream' });
+    xhr.open('PUT', `/api/workspaces/${id}/inputs/file?${query.toString()}`);
+    xhr.setRequestHeader('content-type', file.type || 'application/octet-stream');
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress?.(Math.round((event.loaded / Math.max(event.total, 1)) * 100));
+    };
+    xhr.onerror = () => reject(new ApiError(0, 'Upload failed: network error'));
+    xhr.onload = () => {
+      let body: { error?: string; message?: string; details?: unknown; approval?: Approval } | null = null;
+      try { body = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { body = null; }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body as unknown as InputItem);
+      else reject(new ApiError(xhr.status, body?.message || body?.error || `Upload failed (HTTP ${xhr.status})`, body?.details, body?.approval));
+    };
+    xhr.send(file);
+  }),
   attachInput: (inputId: string, sessionId: string) =>
     request<{ attached: boolean }>(`/inputs/${inputId}/attach`, { method: 'POST', body: JSON.stringify({ sessionId }) }),
   transcribeInput: (inputId: string, workspaceId: string, approvalId?: string) =>
     request<InputItem>(`/inputs/${inputId}/transcribe`, { method: 'POST', body: JSON.stringify({ workspaceId, approvalId }) }),
+  analyzeInput: (inputId: string, workspaceId: string, approvalId?: string) =>
+    request<MediaAnalysis>(`/inputs/${inputId}/analyze`, { method: 'POST', body: JSON.stringify({ workspaceId, approvalId }) }),
+  inputAnalysis: (inputId: string) => request<MediaAnalysis>(`/inputs/${inputId}/analysis`),
   deleteInput: (inputId: string) => request<{ deleted: boolean }>(`/inputs/${inputId}`, { method: 'DELETE' }),
+
+  memoryList: (id: string, params: { query?: string; kind?: string; status?: string; limit?: number } = {}) => {
+    const search = new URLSearchParams();
+    if (params.query) search.set('query', params.query);
+    if (params.kind) search.set('kind', params.kind);
+    if (params.status) search.set('status', params.status);
+    if (params.limit) search.set('limit', String(params.limit));
+    return request<MemoryItem[]>(`/workspaces/${id}/memory${search.toString() ? `?${search}` : ''}`);
+  },
+  memoryAdd: (id: string, data: { kind: string; title: string; content: string; tags?: string[]; importance?: number; sessionId?: string }) =>
+    request<MemoryItem>(`/workspaces/${id}/memory`, { method: 'POST', body: JSON.stringify(data) }),
+  memoryUpdate: (memoryId: string, data: Record<string, unknown>) =>
+    request<MemoryItem>(`/memory/${memoryId}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  memorySupersede: (memoryId: string, data: { title?: string; content: string; tags?: string[] }) =>
+    request<{ previous: MemoryItem; current: MemoryItem }>(`/memory/${memoryId}/supersede`, { method: 'POST', body: JSON.stringify(data) }),
+  memoryDelete: (memoryId: string) => request<{ deleted: boolean }>(`/memory/${memoryId}`, { method: 'DELETE' }),
+  memoryState: (id: string) => request<ProjectState>(`/workspaces/${id}/memory/state`),
+  memoryContext: (id: string, query: string) =>
+    request<{ text: string; memoryIds: string[] }>(`/workspaces/${id}/memory/context?query=${encodeURIComponent(query)}`),
+  memoryProfile: (id: string, patch: Record<string, unknown>) =>
+    request<ProjectState['profile']>(`/workspaces/${id}/memory/profile`, { method: 'POST', body: JSON.stringify(patch) }),
+  memorySnapshots: (id: string) => request<MemorySnapshot[]>(`/workspaces/${id}/memory/snapshots`),
+  memoryCreateSnapshot: (id: string, label: string) =>
+    request<MemorySnapshot>(`/workspaces/${id}/memory/snapshots`, { method: 'POST', body: JSON.stringify({ label }) }),
+  memoryRestore: (id: string, snapshotId: string) =>
+    request<{ restored: number; safety_snapshot_id: string }>(`/workspaces/${id}/memory/snapshots/${snapshotId}/restore`, { method: 'POST', body: '{}' }),
+  memoryExport: (id: string) => request<Record<string, unknown>>(`/workspaces/${id}/memory/export`),
+  memoryImport: (id: string, payload: unknown, confirm: string) =>
+    request<{ imported: number; safety_snapshot_id: string }>(`/workspaces/${id}/memory/import`, { method: 'POST', body: JSON.stringify({ payload, confirm }) }),
+  memoryDeleteAll: (id: string, confirm: string, purgeSnapshots = false) =>
+    request<{ deleted: boolean; safety_snapshot_id: string | null }>(`/workspaces/${id}/memory`, { method: 'DELETE', body: JSON.stringify({ confirm, purgeSnapshots }) }),
+
+  /* --------------------- Phase 2: repositories, sync, OAuth ------------------ */
+  oauthProviders: () => request<OAuthProviderInfo[]>('/oauth/providers'),
+  configureOAuthProvider: (provider: string, data: { clientId?: string; clientSecret?: string }) =>
+    request<OAuthProviderInfo>(`/oauth/providers/${encodeURIComponent(provider)}/config`, { method: 'POST', body: JSON.stringify(data) }),
+  oauthConnections: (workspaceId: string) => request<OAuthConnection[]>(`/workspaces/${workspaceId}/oauth/connections`),
+  startOAuth: (workspaceId: string, provider: string, scopes?: string[]) =>
+    request<OAuthStartResponse>(`/workspaces/${workspaceId}/oauth/${encodeURIComponent(provider)}/start`, {
+      method: 'POST', body: JSON.stringify(scopes ? { scopes } : {}),
+    }),
+  refreshOAuth: (workspaceId: string, connectionId: string) =>
+    request<OAuthConnection>(`/workspaces/${workspaceId}/oauth/connections/${connectionId}/refresh`, { method: 'POST', body: '{}' }),
+  revokeOAuth: (workspaceId: string, connectionId: string) =>
+    request<OAuthConnection>(`/workspaces/${workspaceId}/oauth/connections/${connectionId}/revoke`, { method: 'POST', body: '{}' }),
+
+  repoSearch: (workspaceId: string, query: string, oauthConnectionId?: string) => {
+    const params = new URLSearchParams({ query });
+    if (oauthConnectionId) params.set('oauthConnectionId', oauthConnectionId);
+    return request<RepositorySearchResponse>(`/workspaces/${workspaceId}/repositories/search?${params}`);
+  },
+  repoAuthenticated: (workspaceId: string, oauthConnectionId: string) =>
+    request<{ authenticated: boolean; public_only: boolean; items: RepositorySearchResponse['items'] }>(
+      `/workspaces/${workspaceId}/repositories/authenticated?oauthConnectionId=${encodeURIComponent(oauthConnectionId)}`,
+    ),
+  repoConnections: (workspaceId: string) => request<RepositoryConnection[]>(`/workspaces/${workspaceId}/repositories/connections`),
+  addRepoConnection: (workspaceId: string, data: {
+    provider: string; fullName: string; defaultBranch?: string; localPath?: string; private?: boolean; oauthConnectionId?: string | null;
+  }) => request<RepositoryConnection>(`/workspaces/${workspaceId}/repositories/connections`, { method: 'POST', body: JSON.stringify(data) }),
+  deleteRepoConnection: (workspaceId: string, connectionId: string) =>
+    request<{ deleted: boolean; id: string }>(`/workspaces/${workspaceId}/repositories/connections/${connectionId}`, { method: 'DELETE' }),
+  importRepo: (workspaceId: string, data: {
+    fullName: string; branch?: string; targetDir: string; approvalId?: string; oauthConnectionId?: string; defaultBranch?: string;
+  }) => request<{
+    imported?: boolean; path?: string; connection?: RepositoryConnection; commit_sha?: string;
+    target_dir?: string; branch?: string; checkpoint_id?: string;
+  }>(
+    `/workspaces/${workspaceId}/repositories/import`, { method: 'POST', body: JSON.stringify(data) },
+  ),
+  analyzeRepo: (workspaceId: string, data: { connectionId?: string; targetDir?: string; fullName?: string }) =>
+    request<RepositoryAnalysis>(`/workspaces/${workspaceId}/repositories/analyze`, { method: 'POST', body: JSON.stringify(data) }),
+  repoAnalyses: (workspaceId: string) => request<RepositoryAnalysisList[]>(`/workspaces/${workspaceId}/repositories/analyses`),
+  repoAnalysis: (workspaceId: string, analysisId: string) =>
+    request<RepositoryAnalysis>(`/workspaces/${workspaceId}/repositories/analyses/${analysisId}`),
+  repoAnalyzeAi: (workspaceId: string, analysisId: string, approvalId?: string) =>
+    request<{ analysis: RepositoryAnalysis; insights: NonNullable<RepositoryAnalysis['report']['ai_insights']> }>(
+      `/workspaces/${workspaceId}/repositories/analyses/${analysisId}/ai`, { method: 'POST', body: JSON.stringify({ approvalId }) },
+    ),
+  repoCreateSession: (workspaceId: string, analysisId: string, data: { goal?: string; mode?: string }) =>
+    request<{ session: Session; analysis_id: string }>(
+      `/workspaces/${workspaceId}/repositories/analyses/${analysisId}/session`, { method: 'POST', body: JSON.stringify(data) },
+    ),
+
+  syncStatus: (workspaceId: string, connectionId: string) =>
+    request<RepositorySyncStatus>(`/workspaces/${workspaceId}/repositories/${connectionId}/sync/status`),
+  syncBranches: (workspaceId: string, connectionId: string) =>
+    request<RepositoryBranches>(`/workspaces/${workspaceId}/repositories/${connectionId}/branches`),
+  syncCommits: (workspaceId: string, connectionId: string, branch?: string) => {
+    const params = new URLSearchParams();
+    if (branch) params.set('branch', branch);
+    return request<RepositoryCommit[]>(`/workspaces/${workspaceId}/repositories/${connectionId}/commits${params.toString() ? `?${params}` : ''}`);
+  },
+  syncCompare: (workspaceId: string, connectionId: string, base: string, head: string, includeDiff = true) => {
+    const params = new URLSearchParams({ base, head, diff: includeDiff ? 'true' : 'false' });
+    return request<RepositoryCompare>(`/workspaces/${workspaceId}/repositories/${connectionId}/compare?${params}`);
+  },
+  syncFileDiff: (workspaceId: string, connectionId: string, base: string, head: string, filePath: string) => {
+    const params = new URLSearchParams({ base, head, path: filePath });
+    return request<RepositoryFileDiff>(`/workspaces/${workspaceId}/repositories/${connectionId}/file-diff?${params}`);
+  },
+  syncPullPreview: (workspaceId: string, connectionId: string, branch?: string) =>
+    request<RepositorySyncRun>(`/workspaces/${workspaceId}/repositories/${connectionId}/sync/pull-preview`, {
+      method: 'POST', body: JSON.stringify({ branch }),
+    }),
+  syncPushPreview: (workspaceId: string, connectionId: string, branch?: string) =>
+    request<RepositorySyncRun>(`/workspaces/${workspaceId}/repositories/${connectionId}/sync/push-preview`, {
+      method: 'POST', body: JSON.stringify({ branch }),
+    }),
+  syncApply: (workspaceId: string, runId: string, data: {
+    approvalId?: string; resolutions?: Record<string, 'ours' | 'theirs' | { choice: 'content'; content: string }>;
+  }) => request<RepositorySyncRun>(`/workspaces/${workspaceId}/repositories/sync/runs/${runId}/apply`, {
+    method: 'POST', body: JSON.stringify(data),
+  }),
+  syncHistory: (workspaceId: string, connectionId?: string) =>
+    request<RepositorySyncRun[]>(`/workspaces/${workspaceId}/repositories/sync/history${connectionId ? `?connectionId=${encodeURIComponent(connectionId)}` : ''}`),
+  syncRollback: (workspaceId: string, runId: string, approvalId?: string) =>
+    request<{
+      rolled_back: boolean; run: RepositorySyncRun; history_reset: boolean; files?: number;
+      restored_checkpoint_id?: string; safety_checkpoint_id?: string;
+    }>(
+      `/workspaces/${workspaceId}/repositories/sync/runs/${runId}/rollback`, { method: 'POST', body: JSON.stringify({ approvalId }) },
+    ),
+  createRepoPullRequest: (workspaceId: string, connectionId: string, data: {
+    title: string; body?: string; head: string; base?: string; approvalId?: string;
+  }) => request<{ created: boolean; pull_request: { number: number; html_url: string; state: string; verified: boolean }; approval_id: string }>(
+    `/workspaces/${workspaceId}/repositories/${connectionId}/pull-requests`, { method: 'POST', body: JSON.stringify(data) },
+  ),
 };

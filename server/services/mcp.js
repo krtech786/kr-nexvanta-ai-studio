@@ -4,17 +4,32 @@ import { spawn } from 'node:child_process';
 import { getDb, now } from '../db.js';
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
-import { assertApproved } from './approvals.js';
+import { assertApproved, consumeApproval } from './approvals.js';
 import { HttpError, ApprovalRequired, redact } from '../security.js';
 
 const clients = new Map();
+const starting = new Map();
 const protocolVersion = '2024-11-05';
 
-function configPath(workspace) { return path.join(workspace.path, '.nexvanta', 'mcp.json'); }
+function internalDir(workspace, { create = false } = {}) {
+  const dir = path.join(workspace.path, '.nexvanta');
+  if (fs.existsSync(dir)) {
+    if (fs.lstatSync(dir).isSymbolicLink()) throw new HttpError(403, '.nexvanta must not be a symlink');
+    const real = fs.realpathSync(dir);
+    const root = fs.realpathSync(workspace.path);
+    if (real !== root && !real.startsWith(root + path.sep)) throw new HttpError(403, '.nexvanta escapes the workspace');
+  } else if (create) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  return dir;
+}
+
+function configPath(workspace, options) { return path.join(internalDir(workspace, options), 'mcp.json'); }
 
 export function readConfig(workspace) {
   const file = configPath(workspace);
   if (!fs.existsSync(file)) return { servers: [] };
+  if (fs.lstatSync(file).isSymbolicLink()) throw new HttpError(403, 'MCP config must not be a symlink');
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
     return { servers: Array.isArray(data.servers) ? data.servers : [] };
@@ -24,9 +39,10 @@ export function readConfig(workspace) {
 }
 
 function writeConfig(workspace, config) {
-  fs.mkdirSync(path.dirname(configPath(workspace)), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(configPath(workspace), JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(configPath(workspace), 0o600); } catch { /* best effort */ }
+  const file = configPath(workspace, { create: true });
+  if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) throw new HttpError(403, 'MCP config must not be a symlink');
+  fs.writeFileSync(file, JSON.stringify(config, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
 }
 
 export function addServer(workspace, { name, command, args = [], env = {}, enabled = true }) {
@@ -104,8 +120,9 @@ class McpClient {
       this.ready = false;
       this.failAll('MCP server exited');
     });
+    this.child.stdin.on('error', () => { /* surfaced through pending request failures */ });
     this.child.stderr.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-4000);
+      this.stderr = redact((this.stderr + chunk.toString('utf8')).slice(-4000));
     });
     this.child.stdout.on('data', (chunk) => this.onData(chunk));
     const init = await this.request('initialize', {
@@ -140,7 +157,7 @@ class McpClient {
 
   notify(method, params) {
     const payload = JSON.stringify({ jsonrpc: '2.0', method, params });
-    this.child.stdin.write(payload + '\n');
+    try { this.child.stdin.write(payload + '\n'); } catch { /* server gone; pending requests fail */ }
   }
 
   request(method, params, timeoutMs = 30_000) {
@@ -179,23 +196,39 @@ export async function startServer(workspace, name, { approvalId } = {}) {
   const server = config.servers.find((s) => s.name === name);
   if (!server) throw new HttpError(404, 'MCP server not found');
   if (!approvalId) {
-    throw new ApprovalRequired('mcp_start', { name, command: server.command, args: server.args });
+    throw new ApprovalRequired('mcp_start', { name, command: server.command, args: server.args, reason: 'Executes a local process from your configuration.' });
   }
   const approval = assertApproved(workspace.id, approvalId, 'mcp_start');
   if (approval.payload?.name && approval.payload.name !== name) throw new HttpError(403, 'Approval was issued for a different MCP server');
+  if (approval.payload?.command && approval.payload.command !== server.command) throw new HttpError(403, 'Approval was issued for a different MCP command');
+  if (Array.isArray(approval.payload?.args) && JSON.stringify(approval.payload.args) !== JSON.stringify(server.args || [])) {
+    throw new HttpError(403, 'Approval was issued for different MCP arguments');
+  }
+
   const id = key(workspace.id, name);
   if (clients.get(id)?.ready) return { already: true, tools: clients.get(id).tools };
-  const client = new McpClient(workspace, server);
-  clients.set(id, client);
+  if (starting.has(id)) return starting.get(id);
+  consumeApproval(approval.id, 'mcp_start');
+
+  const task = (async () => {
+    const client = new McpClient(workspace, server);
+    clients.set(id, client);
+    try {
+      const info = await client.start();
+      appendJournal(workspace.id, 'mcp.started', 'user', { name, tools: client.tools.map((t) => t.name), approval_id: approvalId });
+      emitWorkspaceEvent(workspace.id, 'mcp.started', { name });
+      return { started: true, tools: client.tools, server_info: info.init?.serverInfo || null };
+    } catch (err) {
+      if (clients.get(id) === client) clients.delete(id);
+      client.stop();
+      throw err instanceof HttpError ? err : new HttpError(502, `MCP start failed: ${redact(err.message)}`);
+    }
+  })();
+  starting.set(id, task);
   try {
-    const info = await client.start();
-    appendJournal(workspace.id, 'mcp.started', 'user', { name, tools: client.tools.map((t) => t.name), approval_id: approvalId });
-    emitWorkspaceEvent(workspace.id, 'mcp.started', { name });
-    return { started: true, tools: client.tools, server_info: info.init?.serverInfo || null };
-  } catch (err) {
-    clients.delete(id);
-    client.stop();
-    throw err instanceof HttpError ? err : new HttpError(502, `MCP start failed: ${redact(err.message)}`);
+    return await task;
+  } finally {
+    starting.delete(id);
   }
 }
 

@@ -19,6 +19,8 @@ import { HttpError, childEnv, redact, safeJoin, sha256 } from '../security.js';
 const jobs = new Map();
 const MAX_JOBS_PER_WORKSPACE = 20;
 const MAX_TOTAL_JOBS = 100;
+const MAX_RUNNING_PER_WORKSPACE = 8;
+const MAX_RUNNING_TOTAL = 24;
 const MAX_STORED_BYTES = 512 * 1024;
 const MAX_CHUNKS = 5000;
 const MAX_INPUT_BYTES = 8192;
@@ -89,10 +91,18 @@ export function startJob(workspace, { command, cwd = '.', approvalId = null, act
   const clean = authorizeCommand(workspace, { command, approvalId, actor });
   const dir = safeJoin(workspace.path, cwd || '.');
 
+  const running = [...jobs.values()].filter((job) => job.status === 'running');
+  if (running.filter((job) => job.workspaceId === workspace.id).length >= MAX_RUNNING_PER_WORKSPACE) {
+    throw new HttpError(429, `Too many running jobs in this workspace (max ${MAX_RUNNING_PER_WORKSPACE}); wait or cancel one`);
+  }
+  if (running.length >= MAX_RUNNING_TOTAL) {
+    throw new HttpError(429, `Too many running terminal jobs (max ${MAX_RUNNING_TOTAL})`);
+  }
+
   const job = {
     id: crypto.randomUUID(), workspaceId: workspace.id, command: clean, cwd: cwd || '.', actor,
     status: 'running', code: null, signal: null, pid: null, startedAt: new Date().toISOString(),
-    endedAt: null, timedOut: false, cancelled: false, truncated: false,
+    endedAt: null, timedOut: false, cancelled: false, truncated: false, stdinError: null,
     seq: 0, storedBytes: 0, chunks: [], emitter: new EventEmitter(),
   };
   job.emitter.setMaxListeners(50);
@@ -111,6 +121,7 @@ export function startJob(workspace, { command, cwd = '.', approvalId = null, act
 
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
+  child.stdin.on('error', (err) => { job.stdinError = err.message; });
   child.stdout.on('data', (text) => record(job, 'stdout', text));
   child.stderr.on('data', (text) => record(job, 'stderr', text));
   child.on('error', (err) => {
@@ -183,11 +194,17 @@ export function subscribeJob(jobId, { onChunk, onExit, after = 0 } = {}) {
 export function sendInput(jobId, data) {
   const job = mustGet(jobId);
   if (job.status !== 'running') throw new HttpError(409, `Job is ${job.status}`);
+  if (job.stdinError) throw new HttpError(409, `Job stdin is closed: ${job.stdinError}`);
   const text = String(data ?? '');
   if (!text) return { written: 0 };
   if (Buffer.byteLength(text) > MAX_INPUT_BYTES) throw new HttpError(413, `Input exceeds ${MAX_INPUT_BYTES} bytes`);
   if (!job.child.stdin.writable) throw new HttpError(409, 'Job stdin is closed');
-  job.child.stdin.write(text);
+  if (job.child.stdin.writableLength > 64 * 1024) throw new HttpError(429, 'Job stdin buffer is full; wait for the process to read it');
+  try {
+    job.child.stdin.write(text, (err) => { if (err) job.stdinError = err.message; });
+  } catch (err) {
+    throw new HttpError(409, `Could not write to stdin: ${err.message}`);
+  }
   appendJournal(job.workspaceId, 'command.input', job.actor, { job_id: job.id, bytes: Buffer.byteLength(text) });
   return { written: Buffer.byteLength(text) };
 }

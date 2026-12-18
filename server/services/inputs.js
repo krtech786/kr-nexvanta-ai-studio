@@ -11,8 +11,10 @@ import { getProvider } from './providers.js';
 import { getSecret, secretRef } from './secrets.js';
 import { assertApproved } from './approvals.js';
 import { getWorkspace } from './workspaces.js';
+import { extractDocumentText } from './documents.js';
+import { WORKSPACE_UNAVAILABLE } from './intent.js';
 
-const KINDS = new Set(['text', 'url', 'file', 'image', 'audio', 'video', 'pdf']);
+const KINDS = new Set(['text', 'url', 'file', 'image', 'audio', 'video', 'pdf', 'document']);
 
 export function listInputs(workspaceId) {
   return getDb().prepare('SELECT * FROM inputs WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 200').all(workspaceId)
@@ -76,8 +78,11 @@ export function createFileInput(workspace, { buffer, filename, mime = '', sessio
   const stored = path.join(paths.inputs, id);
   fs.writeFileSync(stored, buffer, { mode: 0o600 });
   const detected = detectKind(buffer, mime, safeName);
-  const meta = { detected_mime: detected.mime, ...detectMetadata(buffer, detected.kind) };
-  const text = detected.kind === 'text' || detected.kind === 'pdf' ? buffer.toString('utf8').slice(0, 200_000) : null;
+  const extracted = ['text', 'pdf', 'document'].includes(detected.kind)
+    ? extractDocumentText(buffer, { filename: safeName, mime: mime || detected.mime, kind: detected.kind })
+    : { text: null, meta: {} };
+  const meta = { detected_mime: detected.mime, ...detectMetadata(buffer, detected.kind), ...extracted.meta };
+  const text = extracted.text ? extracted.text.slice(0, 200_000) : null;
   return insertInput({
     workspace, sessionId, kind: detected.kind, name: safeName, mime: mime || detected.mime,
     size: buffer.length, storedPath: stored, meta: { ...meta, input_id: id }, text,
@@ -87,12 +92,146 @@ export function createFileInput(workspace, { buffer, filename, mime = '', sessio
 export function attachInputToSession(workspace, inputId, sessionId) {
   const input = getInput(inputId);
   if (input.workspace_id !== workspace.id) throw new HttpError(403, 'Input belongs to another workspace');
+  if (sessionId && !getDb().prepare('SELECT id FROM sessions WHERE id = ? AND workspace_id = ?').get(sessionId, workspace.id)) {
+    throw new HttpError(404, WORKSPACE_UNAVAILABLE);
+  }
+  getDb().prepare('UPDATE inputs SET session_id = ? WHERE id = ?').run(sessionId, inputId);
   const body = input.text || `[${input.kind} attachment: ${input.name}]`;
   getDb().prepare(
     'INSERT INTO messages (workspace_id, session_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
   ).run(workspace.id, sessionId, 'user', `Attached ${input.kind} input "${input.name}":\n\n${body}`, JSON.stringify({ input_id: inputId }), now());
   emitWorkspaceEvent(workspace.id, 'session.message', { session_id: sessionId, role: 'user' });
   return { attached: true, input_id: inputId, session_id: sessionId };
+}
+
+function attachmentSummary(row) {
+  const meta = parseJson(row.meta_json, {});
+  return {
+    id: row.id,
+    workspace_id: row.workspace_id,
+    session_id: row.session_id,
+    kind: row.kind,
+    name: row.name,
+    mime: row.mime,
+    size: Number(row.size),
+    created_at: row.created_at,
+    has_text: Boolean(row.extracted_text),
+    has_analysis: Boolean(meta.analysis),
+  };
+}
+
+export function listSessionAttachments(workspaceId, sessionId) {
+  if (!sessionId) return [];
+  return getDb().prepare('SELECT * FROM inputs WHERE workspace_id = ? AND session_id = ? ORDER BY created_at ASC, id ASC')
+    .all(workspaceId, sessionId)
+    .map(attachmentSummary);
+}
+
+export function validateInputIds(workspace, inputIds = []) {
+  if (!workspace?.id || !workspace?.path) throw new HttpError(404, WORKSPACE_UNAVAILABLE);
+  if (inputIds == null) return [];
+  if (!Array.isArray(inputIds)) throw new HttpError(400, 'inputIds must be an array');
+  const ids = [...new Set(inputIds.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (ids.length > 10) throw new HttpError(413, 'Too many attachments (max 10)');
+  return ids.map((id) => {
+    let input;
+    try { input = getInput(id); } catch { throw new HttpError(404, WORKSPACE_UNAVAILABLE); }
+    if (input.workspace_id !== workspace.id) throw new HttpError(404, WORKSPACE_UNAVAILABLE);
+    return input;
+  });
+}
+
+export function attachInputsToSession(workspace, inputIds, sessionId) {
+  const rows = validateInputIds(workspace, inputIds);
+  if (rows.length && (!sessionId || !getDb().prepare('SELECT id FROM sessions WHERE id = ? AND workspace_id = ?').get(sessionId, workspace.id))) {
+    throw new HttpError(404, WORKSPACE_UNAVAILABLE);
+  }
+  const update = getDb().prepare('UPDATE inputs SET session_id = ? WHERE id = ?');
+  for (const row of rows) update.run(sessionId, row.id);
+  if (rows.length) {
+    appendJournal(workspace.id, 'input.attached', 'user', {
+      session_id: sessionId,
+      input_ids: rows.map((row) => row.id),
+      kinds: rows.map((row) => row.kind),
+    });
+    emitWorkspaceEvent(workspace.id, 'input.created', { id: rows[0].id, kind: rows[0].kind, session_id: sessionId });
+  }
+  return { attached: true, session_id: sessionId, input_ids: rows.map((row) => row.id), attachments: rows.map((row) => attachmentSummaryFromHydrated(row)) };
+}
+
+function attachmentSummaryFromHydrated(input) {
+  return {
+    id: input.id,
+    workspace_id: input.workspace_id,
+    session_id: input.session_id,
+    kind: input.kind,
+    name: input.name,
+    mime: input.mime,
+    size: input.size,
+    created_at: input.created_at,
+    has_text: Boolean(input.text),
+    has_analysis: Boolean(input.meta?.analysis),
+  };
+}
+
+function attachmentBody(input) {
+  const analysis = input.meta?.analysis;
+  if (analysis && typeof analysis === 'object') {
+    const sections = [];
+    if (analysis.summary) sections.push(`Analysis summary: ${analysis.summary}`);
+    if (analysis.transcript) sections.push(`Transcript:\n${analysis.transcript}`);
+    if (analysis.ocr_text) sections.push(`OCR text:\n${analysis.ocr_text}`);
+    if (analysis.requirements?.length) sections.push(`Requirements:\n${analysis.requirements.map((item) => `- ${item}`).join('\n')}`);
+    if (analysis.action_items?.length) sections.push(`Action items:\n${analysis.action_items.map((item) => `- ${item}`).join('\n')}`);
+    if (analysis.transcript_error) sections.push(`Transcript unavailable: ${analysis.transcript_error}`);
+    if (analysis.ocr_error) sections.push(`OCR unavailable: ${analysis.ocr_error}`);
+    if (analysis.keyframe_error) sections.push(`Keyframes unavailable: ${analysis.keyframe_error}`);
+    if (sections.length) return sections.join('\n\n');
+  }
+  if (input.text) return input.text;
+  if (input.meta?.extraction_error) return `[Document extraction unavailable: ${input.meta.extraction_error}]`;
+  if (['audio', 'video', 'image'].includes(input.kind)) {
+    return `[${input.kind} attachment "${input.name}" has no extracted text or completed local analysis yet. Do not claim its contents were understood.]`;
+  }
+  return `[${input.kind} attachment: ${input.name}]`;
+}
+
+function buildAttachmentContext(inputs, { maxChars = 48_000, perInputChars = 12_000 } = {}) {
+  const sections = [];
+  let used = 0;
+  for (const input of inputs) {
+    const body = String(attachmentBody(input) || '').slice(0, perInputChars);
+    const header = `Attachment: ${input.name} (${input.kind}, ${input.mime || 'unknown type'}, ${input.size} bytes)`;
+    const section = `${header}\n${body}`;
+    if (used + section.length > maxChars) {
+      const remaining = Math.max(0, maxChars - used);
+      if (remaining > 0) sections.push(section.slice(0, remaining));
+      break;
+    }
+    sections.push(section);
+    used += section.length;
+  }
+  return sections.join('\n\n---\n\n');
+}
+
+export function attachmentContextForIds(workspace, inputIds = [], options = {}) {
+  const rows = validateInputIds(workspace, inputIds);
+  return {
+    text: rows.length ? buildAttachmentContext(rows, options) : '',
+    attachments: rows.map(attachmentSummaryFromHydrated),
+  };
+}
+
+export function attachmentContextForSession(workspace, sessionId, options = {}) {
+  const workspaceId = typeof workspace === 'string' ? workspace : workspace?.id;
+  if (!workspaceId || !sessionId) return { text: '', attachments: [] };
+  const rows = getDb().prepare('SELECT * FROM inputs WHERE workspace_id = ? AND session_id = ? ORDER BY created_at ASC, id ASC')
+    .all(workspaceId, sessionId)
+    .map(hydrate);
+  return {
+    text: rows.length ? buildAttachmentContext(rows, options) : '',
+    attachments: rows.map(attachmentSummaryFromHydrated),
+  };
 }
 
 export function deleteInput(workspace, id) {
@@ -106,23 +245,35 @@ export function deleteInput(workspace, id) {
   return { deleted: true };
 }
 
-function detectKind(buffer, mime, name) {
+function detectKind(buffer, mime = '', name = '') {
   const sig = buffer.subarray(0, 16);
+  const type = String(mime || '').toLowerCase();
+  const lowerName = String(name || '').toLowerCase();
+  const ext = lowerName.match(/\.([a-z0-9]+)$/)?.[1] || '';
+  // ISO-BMFF audio/video share the ftyp signature, so extension/MIME wins for M4A/MOV first.
+  if (ext === 'm4a' || ['audio/mp4', 'audio/x-m4a', 'audio/mpeg4-generic'].includes(type)) return { kind: 'audio', mime: 'audio/mp4' };
+  if (ext === 'mov' || type === 'video/quicktime') return { kind: 'video', mime: 'video/quicktime' };
+  if (sig.subarray(0, 5).toString() === '%PDF-' || ext === 'pdf' || type === 'application/pdf') return { kind: 'pdf', mime: 'application/pdf' };
+  if (ext === 'docx' || type.includes('wordprocessingml')) return { kind: 'document', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
+  if (ext === 'xlsx' || type.includes('spreadsheetml')) return { kind: 'document', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
   if (sig[0] === 0x89 && sig[1] === 0x50 && sig[2] === 0x4e && sig[3] === 0x47) return { kind: 'image', mime: 'image/png' };
   if (sig[0] === 0xff && sig[1] === 0xd8) return { kind: 'image', mime: 'image/jpeg' };
   if (sig.subarray(0, 3).toString() === 'GIF') return { kind: 'image', mime: 'image/gif' };
   if (sig.subarray(0, 4).toString() === 'RIFF' && sig.subarray(8, 12).toString() === 'WEBP') return { kind: 'image', mime: 'image/webp' };
-  if (sig.subarray(4, 8).toString() === 'ftyp') return { kind: 'video', mime: 'video/mp4' };
+  if (sig.subarray(4, 8).toString() === 'ftyp') {
+    return sig.subarray(8, 12).toString() === 'qt  '
+      ? { kind: 'video', mime: 'video/quicktime' }
+      : { kind: 'video', mime: 'video/mp4' };
+  }
   if (sig.subarray(0, 4).toString() === 'RIFF' && sig.subarray(8, 12).toString() === 'WAVE') return { kind: 'audio', mime: 'audio/wav' };
   if (sig.subarray(0, 3).toString() === 'ID3' || (sig[0] === 0xff && (sig[1] & 0xe0) === 0xe0)) return { kind: 'audio', mime: 'audio/mpeg' };
-  if (sig.subarray(0, 5).toString() === '%PDF-') return { kind: 'pdf', mime: 'application/pdf' };
-  if (/^image\//.test(mime)) return { kind: 'image', mime };
-  if (/^audio\//.test(mime)) return { kind: 'audio', mime };
-  if (/^video\//.test(mime)) return { kind: 'video', mime };
-  if (/^text\/|json|xml|javascript|typescript|markdown/.test(mime) || /\.(txt|md|js|ts|tsx|jsx|json|html|css|py|rs|go|java|sh|yml|yaml|toml|xml|csv)$/i.test(name)) {
-    return { kind: 'text', mime: mime || 'text/plain' };
+  if (/^image\//.test(type)) return { kind: 'image', mime: type };
+  if (/^audio\//.test(type)) return { kind: 'audio', mime: type };
+  if (/^video\//.test(type)) return { kind: 'video', mime: type };
+  if (/^text\/|json|xml|javascript|typescript|markdown/.test(type) || /\.(txt|md|js|ts|tsx|jsx|json|html|css|py|rs|go|java|sh|yml|yaml|toml|xml|csv|log)$/i.test(name)) {
+    return { kind: 'text', mime: type || 'text/plain' };
   }
-  return { kind: 'file', mime: mime || 'application/octet-stream' };
+  return { kind: 'file', mime: type || 'application/octet-stream' };
 }
 
 function detectMetadata(buffer, kind) {
@@ -199,7 +350,13 @@ export async function transcribeInput(input, { approvalId } = {}) {
         localEndpoint ? 'Using this provider for transcription requires approval' : 'Sending audio to a remote provider requires approval',
         { provider: provider.name, local: localEndpoint, paid: provider.paid });
     }
-    assertApproved(file.workspace_id, approvalId, 'paid_provider');
+    const approval = assertApproved(file.workspace_id, approvalId, 'paid_provider');
+    if (approval.payload?.input_id && approval.payload.input_id !== file.id) {
+      throw new HttpError(403, 'Approval was issued for a different input');
+    }
+    if (approval.payload?.provider && approval.payload.provider !== provider.name) {
+      throw new HttpError(403, 'Approval was issued for a different provider');
+    }
   }
   const key = getSecret(secretRef(provider.id));
   if (!key) throw new HttpError(401, 'Provider key missing');
@@ -232,15 +389,23 @@ async function transcribeWithLocalEngine(file) {
   let sourcePath = file.stored_path;
   let temporary = null;
   try {
-    if (file.kind === 'video') {
-      const ffmpeg = await runCommand('command -v ffmpeg >/dev/null 2>&1 && echo yes || echo no', { timeoutMs: 5000 });
-      if (!ffmpeg.stdout.trim().startsWith('yes')) {
-        throw new HttpError(501, 'Video transcription needs ffmpeg to extract audio. Install ffmpeg, or upload the audio track directly.');
-      }
+    // Normalise audio and video to 16 kHz mono WAV: this makes MP3/M4A/OGG and video audio
+    // tracks work with engines (like whisper.cpp) that only decode a few container formats.
+    const ffmpeg = await runCommand('command -v ffmpeg >/dev/null 2>&1 && echo yes || echo no', { timeoutMs: 5000 });
+    if (ffmpeg.stdout.trim().startsWith('yes')) {
       temporary = path.join(paths.inputs, `${file.id}-audio.wav`);
       const res = await runCommand(`ffmpeg -v error -y -i ${shellQuote(file.stored_path)} -vn -ac 1 -ar 16000 ${shellQuote(temporary)}`, { timeoutMs: 180_000 });
-      if (res.code !== 0) throw new HttpError(422, `Audio extraction failed: ${redact(res.stderr).slice(0, 300)}`);
-      sourcePath = temporary;
+      if (res.code !== 0) {
+        try { fs.rmSync(temporary, { force: true }); } catch { /* ignore */ }
+        temporary = null;
+        if (file.kind === 'video') throw new HttpError(422, `Audio extraction failed: ${redact(res.stderr).slice(0, 300)}`);
+        // For audio, normalisation is best-effort: the engine may still decode the original.
+        sourcePath = file.stored_path;
+      } else {
+        sourcePath = temporary;
+      }
+    } else if (file.kind === 'video') {
+      throw new HttpError(501, 'Video transcription needs ffmpeg to extract audio. Install ffmpeg, or upload the audio track directly.');
     }
 
     const command = template.split('{input}').join(shellQuote(sourcePath));

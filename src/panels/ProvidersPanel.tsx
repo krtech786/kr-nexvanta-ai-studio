@@ -11,6 +11,14 @@ const blank = {
   paid: false, supports_tools: true, daily_requests: 0, daily_tokens: 0, enabled: true,
 };
 
+// Verified setup presets (docs-verified endpoints/models; key is entered by the user
+// and never pre-filled, logged or displayed).
+const PRESETS = [
+  { id: 'openrouter', label: 'OpenRouter Free', patch: { name: 'OpenRouter Free', kind: 'openai', base_url: 'https://openrouter.ai/api', model: 'openrouter/free', supports_tools: true, priority: 100 } },
+  { id: 'groq', label: 'Groq Free', patch: { name: 'Groq Free', kind: 'openai', base_url: 'https://api.groq.com/openai/v1', model: 'openai/gpt-oss-120b', supports_tools: true, priority: 100 } },
+  { id: 'ollama', label: 'Ollama Local', patch: { name: 'Ollama Local', kind: 'ollama', base_url: 'http://127.0.0.1:11434', model: 'qwen3:8b', supports_tools: false, priority: 100 } },
+] as const;
+
 export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: number; onChanged: () => void; notify: Notify }) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [form, setForm] = useState<typeof blank>(blank);
@@ -150,6 +158,12 @@ export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: 
 
         {showForm && (
           <form className="provider-form" onSubmit={save}>
+            <div className="provider-presets" role="group" aria-label="Quick setup presets">
+              <span className="hint">Quick setup:</span>
+              {PRESETS.map((preset) => (
+                <button key={preset.id} type="button" className="chip" onClick={() => setForm({ ...form, ...preset.patch })}>{preset.label}</button>
+              ))}
+            </div>
             <div className="form-grid">
               <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="My provider" required /></label>
               <label>Kind
@@ -203,8 +217,26 @@ export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: 
                   ) : p.health.status === 'ok' ? (
                     <span className="good-text"><Icon name="check" size={13} /> healthy · {p.health.latency_ms ?? '—'}ms</span>
                   ) : <span className="hint">health unknown</span>}
-                  <span>today: {p.usage.requests} req / {p.usage.tokens} tok{p.daily_requests ? ` · limit ${p.daily_requests}` : ''}</span>
+                  <span>today: {p.usage.requests} req / {p.usage.tokens} tok{p.daily_requests ? ` · limit ${p.daily_requests} · remaining ${Math.max(0, p.daily_requests - p.usage.requests)}` : ''}</span>
+                  {p.health.cooldown_until && Date.parse(p.health.cooldown_until) > Date.now() && (
+                    <span className="bad-text"><Icon name="clock" size={12} /> cooldown until {new Date(p.health.cooldown_until).toLocaleTimeString()}</span>
+                  )}
                 </div>
+                {p.kind === 'openai' && !p.has_key && (
+                  <div className="provider-guidance"><Icon name="key" size={13} /> No API key stored. Use Edit to add your own provider key (it is encrypted on this device and never shown again).</div>
+                )}
+                {p.kind === 'ollama' && (
+                  <div className="provider-guidance"><Icon name="cpu" size={13} /> Local Ollama: http://127.0.0.1:11434 on this phone (if Ollama is installed), or http://&lt;pc-ip&gt;:11434 from a PC on the same Wi-Fi. Use Discover to list its models.</div>
+                )}
+                {p.capabilities && (
+                  <div className="model-chips">
+                    {p.capabilities.tools === true && <code>tools</code>}
+                    {p.capabilities.tools === false && <code>no tools</code>}
+                    {p.capabilities.contextLimit ? <code>ctx {Math.round(p.capabilities.contextLimit / 1000)}k</code> : null}
+                    {p.capabilities.free === true && <code>free</code>}
+                    {p.capabilities.local && <code>local</code>}
+                  </div>
+                )}
                 {models[p.id]?.length > 0 && (
                   <div className="model-chips">{models[p.id].slice(0, 12).map((m) => <code key={m}>{m}</code>)}</div>
                 )}

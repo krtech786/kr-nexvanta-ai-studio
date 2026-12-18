@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { config } from './config.js';
@@ -56,7 +58,9 @@ export function safeJoin(root, relative, { allowInternal = false, mustExist = fa
     throw new HttpError(400, 'Path escapes the workspace');
   }
   const relTarget = path.relative(rootReal, target);
-  if (!allowInternal && isInternalRelative(relTarget)) {
+  // Block access when either the requested path or the resolved real path
+  // points into internal control directories (.git/.nexvanta), including via symlinks.
+  if (!allowInternal && (isInternalRelative(relTarget) || isInternalRelative(relFromRoot))) {
     throw new HttpError(403, 'Internal workspace files are not accessible');
   }
   if (mustExist && !fs.existsSync(target)) throw new HttpError(404, 'File not found');
@@ -74,23 +78,84 @@ const PRIVATE_V4 = [
   /^10\./, /^127\./, /^169\.254\./, /^192\.168\./,
   /^172\.(1[6-9]|2\d|3[01])\./, /^0\./, /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./,
 ];
-const BLOCKED_HOSTNAMES = new Set(['localhost', 'metadata.google.internal', 'metadata', 'instance-data']);
+const BLOCKED_HOSTNAMES = new Set([
+  'localhost', '127.0.0.1', '0.0.0.0', '::1',    // loopback
+  'metadata.google.internal', 'metadata', 'instance-data',    // GCE/AWS metadata
+  'bridge', 'docker', 'host', 'none', 'null',    // container/internal
+]);
 
 export function isPrivateAddress(address) {
   const family = net.isIP(address);
   if (family === 4) {
     if (PRIVATE_V4.some((re) => re.test(address))) return true;
+    // 192.0.0.0/24 (IETF protocol assignments) and multicast/reserved space.
+    if (address.startsWith('192.0.0.')) return true;
+    // Multicast: 224.0.0.0/4
+    if (Number(address.slice(0, 3)) >= 224 && Number(address.slice(0, 3)) <= 239) return true;
+    // 0.0.0.0/8 is this host
+    if (address === '0.0.0.0') return true;
     return false;
   }
   if (family === 6) {
     const a = address.toLowerCase();
-    return a === '::1' || a === '::' || a.startsWith('fe80:') || a.startsWith('fc') || a.startsWith('fd') ||
-      a.startsWith('::ffff:127.') || a.startsWith('::ffff:10.') || a.startsWith('::ffff:192.168.');
+    // Loopback
+    if (a === '::1' || a === '::') return true;
+    // Link-local: fe80::/10
+    if (/^fe80::/.test(a)) return true;
+    // Unique local: fc00::/7 (fd00::/8 is the well-known subset)
+    if (/^fc/.test(a) || /^fd/.test(a)) return true;
+    // IPv4-mapped IPv6: ::ffff:w.x.y.z /96 (dotted or hex form)
+    if (a.startsWith('::ffff:')) {
+      const tail = a.slice('::ffff:'.length);
+      // dotted-decimal form
+      if (net.isIP(tail) === 4) {
+        return isPrivateAddress4(tail);
+      }
+      // hex form: ::ffff:7f00:1 or ::ffff:7f00:0001
+      const m = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+      if (m) {
+        const hi = parseInt(m[1], 16);
+        const lo = parseInt(m[2], 16);
+        const ip = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isPrivateAddress4(ip);
+      }
+      // Unknown mapped form - be safe
+      return true;
+    }
+    // IPv4-compatible: ::5c0a:0/96 (deprecated, but still check)
+    if (/^::0:/.test(a)) return true;
+    // NAT64 well-known prefix 64:ff9b::/96 - check embedded IPv4
+    if (a.startsWith('64:ff9b::')) {
+      const tail = a.slice('64:ff9b::'.length);
+      // tail can be dotted-decimal (x.x.x.x) or hex (xxxx:xxxx)
+      if (net.isIP(tail) === 4) return isPrivateAddress4(tail);
+      const m = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+      if (m) {
+        const hi = parseInt(m[1], 16);
+        const lo = parseInt(m[2], 16);
+        const ip = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+        return isPrivateAddress4(ip);
+      }
+      // If we can't parse, be safe and block (NAT64 can map to private ranges)
+      return true;
+    }
+    // Multicast IPv6: ff00::/8
+    if (a.startsWith('ff')) return true;
+    return false;
   }
   return false;
 }
 
-export async function assertPublicUrl(raw, { allowLocal = false } = {}) {
+function isPrivateAddress4(address) {
+  if (PRIVATE_V4.some((re) => re.test(address))) return true;
+  if (address.startsWith('192.0.0.')) return true;
+  // Multicast: 224.0.0.0/4
+  if (Number(address.slice(0, 3)) >= 224 && Number(address.slice(0, 3)) <= 239) return true;
+  if (address === '0.0.0.0') return true;
+  return false;
+}
+
+export async function resolvePublicUrl(raw, { allowLocal = false } = {}) {
   let url;
   try { url = new URL(raw); } catch { throw new HttpError(400, 'Invalid URL'); }
   if (!['http:', 'https:'].includes(url.protocol)) throw new HttpError(400, 'Only http(s) URLs are allowed');
@@ -101,7 +166,7 @@ export async function assertPublicUrl(raw, { allowLocal = false } = {}) {
   }
   if (net.isIP(host)) {
     if (isPrivateAddress(host) && !allowLocal) throw new HttpError(403, 'Local/private addresses are blocked');
-    return url;
+    return { url, hostname: host, addresses: [{ address: host, family: net.isIP(host) }] };
   }
   let resolved;
   try {
@@ -109,37 +174,93 @@ export async function assertPublicUrl(raw, { allowLocal = false } = {}) {
   } catch {
     throw new HttpError(400, 'Host could not be resolved');
   }
-  if (!allowLocal && resolved.some((entry) => isPrivateAddress(entry.address))) {
-    throw new HttpError(403, 'Host resolves to a private address');
+  if (!resolved.length) throw new HttpError(400, 'Host could not be resolved');
+  if (!allowLocal) {
+    for (const entry of resolved) {
+      if (isPrivateAddress(entry.address)) throw new HttpError(403, 'Host resolves to a private address');
+    }
   }
+  // Pin to the validated addresses. Callers must use these addresses for the actual
+  // connection (see secureRequest) to prevent DNS rebinding/TOCTOU.
+  return { url, hostname: host, addresses: resolved.map((e) => ({ address: e.address, family: e.family })) };
+}
+
+export async function assertPublicUrl(raw, { allowLocal = false } = {}) {
+  const { url } = await resolvePublicUrl(raw, { allowLocal });
   return url;
 }
 
-export async function fetchLimited(rawUrl, { maxBytes = 512 * 1024, timeoutMs = 15_000, allowLocal = false, headers = {} } = {}) {
-  const url = await assertPublicUrl(rawUrl, { allowLocal });
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: { 'user-agent': 'NexvantaStudio/0.1 (+local)', accept: '*/*', ...headers },
-    });
-    if (res.url && res.url !== url.href) {
-      // Re-validate the final hop after redirects.
-      await assertPublicUrl(res.url, { allowLocal });
+function requestOncePinned(url, { method='GET', headers={}, body, timeoutMs=15_000, maxBytes=512*1024, pinned }) {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const port = url.port ? Number(url.port) : (isHttps ? 443 : 80);
+    const options = {
+      protocol: url.protocol,
+      hostname: url.hostname, // keep original hostname for TLS SNI/cert verification
+      port,
+      path: `${url.pathname || '/'}${url.search || ''}`,
+      method,
+      headers,
+      timeout: timeoutMs,
+      lookup: (_hostname, _opts, cb) => cb(null, pinned.address, pinned.family),
+    };
+    if (isHttps) {
+      options.servername = url.hostname;
+      options.rejectUnauthorized = true;
     }
-    if (!res.ok) throw new HttpError(502, `Upstream returned ${res.status}`);
-    const buffer = Buffer.from(await res.arrayBuffer());
-    if (buffer.length > maxBytes) throw new HttpError(413, `Response exceeds ${maxBytes} bytes`);
-    return { url: res.url || url.href, status: res.status, contentType: res.headers.get('content-type') || '', buffer };
-  } catch (err) {
-    if (err.name === 'AbortError') throw new HttpError(504, 'Upstream request timed out');
-    if (err instanceof HttpError) throw err;
-    throw new HttpError(502, `Upstream request failed: ${err.message}`);
-  } finally {
-    clearTimeout(timer);
+    const req = lib.request(options, (res) => {
+      const status = res.statusCode || 0;
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy(new HttpError(413, `Response exceeds ${maxBytes} bytes`));
+          res.destroy();
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      res.on('end', () => resolve({ status, headers: res.headers, buffer: Buffer.concat(chunks), url: url.href }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new HttpError(504, 'Upstream request timed out')));
+    req.on('error', reject);
+    if (body && method !== 'GET' && method !== 'HEAD') req.write(body);
+    req.end();
+  });
+}
+
+export async function fetchLimited(rawUrl, { maxBytes = 512 * 1024, timeoutMs = 15_000, allowLocal = false, headers = {}, method = 'GET', body, maxRedirects = 3 } = {}) {
+  const upper = String(method || 'GET').toUpperCase();
+  let current = await resolvePublicUrl(rawUrl, { allowLocal });
+  let currentMethod = upper;
+  let currentBody = body;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const pinned = current.addresses[0];
+    if (!pinned?.address) throw new HttpError(502, 'No validated address for host');
+    const res = await requestOncePinned(current.url, {
+      method: currentMethod,
+      headers: { 'user-agent': 'NexvantaStudio/0.1 (+local)', accept: '*/*', ...headers },
+      body: currentBody,
+      timeoutMs,
+      maxBytes,
+      pinned,
+    });
+    if ([301,302,303,307,308].includes(res.status)) {
+      const location = res.headers.location || res.headers.Location;
+      if (!location) throw new HttpError(502, 'Redirect without a Location header');
+      if (hop >= maxRedirects) throw new HttpError(502, 'Too many redirects');
+      const nextUrl = new URL(String(location), current.url).href;
+      current = await resolvePublicUrl(nextUrl, { allowLocal }); // validate each redirect hop before connect
+      if (res.status === 303) { currentMethod = 'GET'; currentBody = undefined; }
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) throw new HttpError(502, `Upstream returned ${res.status}`);
+    return { url: res.url, status: res.status, contentType: res.headers['content-type'] || '', buffer: res.buffer };
   }
+  throw new HttpError(502, 'Too many redirects');
 }
 
 const DESTRUCTIVE = [
@@ -150,17 +271,21 @@ const DESTRUCTIVE = [
   { re: /\b(shutdown|reboot|poweroff|halt)\b/, reason: 'system power control' },
   { re: />\s*\/dev\/(sd|mmcblk|block)/, reason: 'raw device write' },
   { re: /\bchmod\s+-R\s+777\s+\/(\s|$)/, reason: 'permission change on root' },
+  { re: /\b(curl|wget)\b[^\n]*\b(openrouter\.ai|api\.openrouter\.ai|\/api\/v1\/chat\/completions|\/api\/v1\/models)\b/i, reason: 'direct provider HTTP probing is not allowed; use the configured provider adapter' },
+  { re: /\b(python3?|node|ruby|php)\b[^\n]*\b(openrouter\.ai|api\.openrouter\.ai|chat\/completions|OPENROUTER_API_KEY)\b/i, reason: 'direct provider HTTP probing is not allowed; use the configured provider adapter' },
 ];
 
 const NEEDS_APPROVAL = [
   { re: /\bsudo\b/, reason: 'privileged command' },
-  { re: /\bgit\s+push\b/, reason: 'external git push' },
-  { re: /\bgit\s+reset\s+--hard\b/, reason: 'discards uncommitted work' },
-  { re: /\bgit\s+clean\s+-[a-zA-Z]*f/, reason: 'deletes untracked files' },
-  { re: /\bnpm\s+publish\b|\bpnpm\s+publish\b/, reason: 'package publication' },
+  { re: /\bgit\b.*\bpush\b/, reason: 'external git push' },
+  { re: /\bgit\b.*\breset\b.*\B--hard\b|\bgit\b.*\breset\s+--hard\b/, reason: 'discards uncommitted work' },
+  { re: /\bgit\b.*\bclean\b.*\s-[a-zA-Z]*f/, reason: 'deletes untracked files' },
+  { re: /\b(npm|pnpm)\b.*\bpublish\b/, reason: 'package publication' },
   { re: /\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh)\b/, reason: 'piping remote script to shell' },
   { re: /\b(docker|podman|kubectl|terraform)\b/, reason: 'infrastructure control' },
-  { re: /\brm\s+-[a-zA-Z]*[rf]/, reason: 'recursive file deletion' },
+  { re: /\brm\s+-[a-zA-Z]*[rR]/, reason: 'recursive file deletion' },
+  { re: /\bfind\b.*\s-delete\b/, reason: 'find delete action' },
+  { re: /\bgh\s+repo\s+delete\b/, reason: 'repository deletion' },
   { re: /\b(deploy|release)\b/, reason: 'deployment action' },
 ];
 

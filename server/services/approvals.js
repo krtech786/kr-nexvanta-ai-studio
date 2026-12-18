@@ -59,6 +59,19 @@ export function assertApproved(workspaceId, approvalId, action) {
   return approval;
 }
 
+/**
+ * Mark an approval as used, atomically. An approval authorizes exactly one action; replaying it
+ * must fail even if the process crashed between the action and the bookkeeping.
+ */
+export function consumeApproval(id, action) {
+  const approval = getApproval(id);
+  if (approval.action !== action) throw new HttpError(403, 'Approval action mismatch');
+  const info = getDb().prepare("UPDATE approvals SET status='consumed' WHERE id=? AND status='approved'").run(id);
+  if (Number(info.changes) !== 1) throw new HttpError(409, `Approval is not usable (${approval.status})`);
+  appendJournal(approval.workspace_id, 'approval.consumed', 'system', { approval_id: id, action });
+  return getApproval(id);
+}
+
 export function hasApproval(workspaceId, approvalId, action) {
   if (!approvalId) return false;
   try { assertApproved(workspaceId, approvalId, action); return true; } catch { return false; }

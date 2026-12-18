@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
+import { createEventSource, type SseSource } from '../sse';
 import type { Approval, TerminalChunk, TerminalJob, Workspace } from '../types';
 import { Icon } from '../components/Icon';
 import { Spinner } from '../ui';
+import { loadState, saveState } from '../persistence';
 
 type Notify = (message: string, tone?: 'info' | 'good' | 'bad') => void;
 
@@ -10,22 +12,27 @@ interface Line { id: number; kind: 'cmd' | 'out' | 'err' | 'meta' | 'approval' |
 
 const QUICK = ['git status --short', 'ls -la', 'git log --oneline -5'];
 const MAX_LINES = 1500;
+const introLine = (workspacePath: string): Line => ({
+  id: 1,
+  kind: 'meta',
+  text: `KK Build shell · ${workspacePath}\nStreaming jobs with live output, stdin and cancellation. Commands run inside the workspace with a timeout and a destructive-command denylist.`,
+});
 
 export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Workspace; notify: Notify; onChanged: () => void }) {
-  const [lines, setLines] = useState<Line[]>([{
-    id: 1,
-    kind: 'meta',
-    text: `Nexvanta shell · ${workspace.path}\nStreaming jobs with live output, stdin and cancellation. Commands run inside the workspace with a timeout and a destructive-command denylist.`,
-  }]);
+  const [lines, setLines] = useState<Line[]>(() => {
+    const saved = loadState<Line[]>(`terminal.${workspace.id}`, []);
+    return saved.length ? saved : [introLine(workspace.path)];
+  });
   const [command, setCommand] = useState('');
   const [running, setRunning] = useState(false);
   const [job, setJob] = useState<TerminalJob | null>(null);
-  const [history, setHistory] = useState<string[]>([]);
+  const [history, setHistory] = useState<string[]>(() => loadState<string[]>(`terminal.history.${workspace.id}`, []));
   const [histIndex, setHistIndex] = useState(-1);
   const [pending, setPending] = useState<{ approval: Approval; command: string } | null>(null);
   const counter = useRef(2);
+  const loadedFor = useRef(workspace.id);
   const lastSeq = useRef(0);
-  const source = useRef<EventSource | null>(null);
+  const source = useRef<SseSource | null>(null);
   const openStreamRef = useRef<(jobId: string) => void>(() => {});
   const finished = useRef(true);
   const reconnectTimer = useRef<number | undefined>(undefined);
@@ -34,6 +41,34 @@ export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Wor
   useEffect(() => {
     if (scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   }, [lines, running]);
+
+  // Workspace switches reuse this component: reload its durable output and history.
+  useEffect(() => {
+    if (loadedFor.current === workspace.id) return;
+    loadedFor.current = workspace.id;
+    const saved = loadState<Line[]>(`terminal.${workspace.id}`, []);
+    setLines(saved.length ? saved : [introLine(workspace.path)]);
+    setHistory(loadState<string[]>(`terminal.history.${workspace.id}`, []));
+    counter.current = Math.max(2, ...saved.map((line) => line.id + 1));
+  }, [workspace.id, workspace.path]);
+
+  // Persist a bounded copy: enough context after process death, never unbounded growth.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      let total = lines.reduce((sum, line) => sum + line.text.length, 0);
+      let bounded = lines;
+      while (bounded.length > 200 || (bounded.length > 40 && total > 150_000)) {
+        total -= bounded[0].text.length;
+        bounded = bounded.slice(1);
+      }
+      saveState(`terminal.${workspace.id}`, bounded);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [lines, workspace.id]);
+
+  useEffect(() => {
+    saveState(`terminal.history.${workspace.id}`, history.slice(0, 100));
+  }, [history, workspace.id]);
 
   useEffect(() => () => {
     source.current?.close();
@@ -63,7 +98,7 @@ export function TerminalPanel({ workspace, notify, onChanged }: { workspace: Wor
 
   const openStream = useCallback((jobId: string) => {
     source.current?.close();
-    const es = new EventSource(`/api/terminal/jobs/${jobId}/stream?after=${lastSeq.current}`);
+    const es = createEventSource(`/api/terminal/jobs/${jobId}/stream?after=${lastSeq.current}`);
     source.current = es;
 
     es.addEventListener('chunk', (event) => {

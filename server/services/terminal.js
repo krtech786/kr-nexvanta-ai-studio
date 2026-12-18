@@ -1,6 +1,6 @@
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
-import { getApproval } from './approvals.js';
+import { getApproval, consumeApproval } from './approvals.js';
 import { config } from '../config.js';
 import { ApprovalRequired, HttpError, checkCommand, runCommand, safeJoin, redact, sha256 } from '../security.js';
 
@@ -16,10 +16,12 @@ export function authorizeCommand(workspace, { command, approvalId = null, actor 
   if (policy.requiresApproval) {
     if (!approvalId) throw new ApprovalRequired('run_command', { command: clean, reason: policy.reason });
     const approval = getApproval(approvalId);
-    if (approval.workspace_id !== workspace.id || approval.action !== 'run_command' || approval.status !== 'approved') {
+    if (approval.workspace_id !== workspace.id || approval.action !== 'run_command') {
       throw new HttpError(403, 'Approval does not cover this command');
     }
+    if (approval.status !== 'approved') throw new HttpError(403, `Approval is ${approval.status}`);
     if (approval.payload?.command !== clean) throw new HttpError(403, 'Approval was issued for a different command');
+    consumeApproval(approval.id, 'run_command');
     appendJournal(workspace.id, 'approval.used', actor, { approval_id: approval.id, action: 'run_command' });
   }
   return clean;

@@ -1,28 +1,37 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
+import { createEventSource } from './sse';
 import type { Overview, SystemInfo, Workspace } from './types';
 import { Icon } from './components/Icon';
 import { StatusPill, Spinner } from './ui';
 import { AgentPanel } from './panels/AgentPanel';
+import { PersonalAgentPanel } from './panels/PersonalAgentPanel';
 import { TerminalPanel } from './panels/TerminalPanel';
 import { PreviewPanel } from './panels/PreviewPanel';
 import { JournalPanel } from './panels/JournalPanel';
+import { MemoryPanel } from './panels/MemoryPanel';
 import { SafetyPanel } from './panels/SafetyPanel';
 import { InputsPanel } from './panels/InputsPanel';
 import { ProvidersPanel } from './panels/ProvidersPanel';
+import { RepositoryPanel } from './panels/RepositoryPanel';
 import { McpPanel } from './panels/McpPanel';
 import { SystemPanel } from './panels/SystemPanel';
+import { native } from './native';
+import { hasDirtyEditorBuffers, hasState, loadTransient, saveTransient, usePersistentState } from './persistence';
 
 const EditorPanel = React.lazy(() => import('./panels/EditorPanel').then((m) => ({ default: m.EditorPanel })));
 
-type Tab = 'agent' | 'editor' | 'terminal' | 'preview' | 'journal' | 'safety' | 'inputs' | 'providers' | 'mcp' | 'system';
+type Tab = 'agent' | 'repository' | 'personal' | 'editor' | 'terminal' | 'preview' | 'journal' | 'memory' | 'safety' | 'inputs' | 'providers' | 'mcp' | 'system';
 
 const TABS: { id: Tab; label: string; icon: React.ComponentProps<typeof Icon>['name'] }[] = [
   { id: 'agent', label: 'Agent', icon: 'robot' },
+  { id: 'repository', label: 'Repositories', icon: 'git' },
+  { id: 'personal', label: 'Personal AI', icon: 'spark' },
   { id: 'editor', label: 'Editor', icon: 'code' },
   { id: 'terminal', label: 'Terminal', icon: 'terminal' },
   { id: 'preview', label: 'Preview', icon: 'eye' },
-  { id: 'journal', label: 'Journal', icon: 'book' },
+  { id: 'journal', label: 'Journal', icon: 'clock' },
+  { id: 'memory', label: 'Memory', icon: 'book' },
   { id: 'safety', label: 'Safety', icon: 'shield' },
   { id: 'inputs', label: 'Inputs', icon: 'upload' },
   { id: 'providers', label: 'Providers', icon: 'cpu' },
@@ -39,10 +48,10 @@ const EVENT_TYPES = [
 
 export default function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = usePersistentState<string | null>('workspace.selected', null);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [system, setSystem] = useState<SystemInfo | null>(null);
-  const [tab, setTab] = useState<Tab>('agent');
+  const [tab, setTab] = usePersistentState<Tab>('nav.tab', 'agent');
   const [refreshKey, setRefreshKey] = useState(0);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -52,7 +61,44 @@ export default function App() {
   const [newName, setNewName] = useState('');
   const [newTemplate, setNewTemplate] = useState('blank');
   const [creating, setCreating] = useState(false);
+  const [restored, setRestored] = useState(false);
+  const [agentTarget, setAgentTarget] = useState<{ id: string; nonce: number } | null>(null);
+  const [newRunNonce, setNewRunNonce] = useState(0);
+  const consumeAgentTarget = useCallback(() => setAgentTarget(null), []);
+  const openAgentSession = useCallback((sessionId: string) => {
+    setAgentTarget({ id: sessionId, nonce: Date.now() });
+    setTab('agent');
+  }, [setTab]);
+  const startNewRun = useCallback(() => {
+    setAgentTarget(null);
+    setNewRunNonce((n) => n + 1);
+    setTab('agent');
+  }, [setTab]);
   const refreshTimer = useRef<number | undefined>(undefined);
+  const panelHost = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    // A persisted tab may be stale after a UI change; fall back to the agent tab.
+    if (!TABS.some((item) => item.id === tab)) setTab('agent');
+  }, [tab, setTab]);
+
+  useEffect(() => {
+    // A genuine recovery indicator: only when an active run or unsaved editor buffer was restored.
+    if (hasState('workspace.selected') || hasState('agent.lastActiveRun') || hasDirtyEditorBuffers()) {
+      setRestored(true);
+      const timer = window.setTimeout(() => setRestored(false), 8000);
+      return () => window.clearTimeout(timer);
+    }
+  }, []);
+
+  useEffect(() => {
+    const host = panelHost.current;
+    if (!host) return;
+    host.scrollTop = Number(loadTransient(`scroll.${tab}`, '0')) || 0;
+    const onScroll = () => saveTransient(`scroll.${tab}`, String(host.scrollTop));
+    host.addEventListener('scroll', onScroll, { passive: true });
+    return () => host.removeEventListener('scroll', onScroll);
+  }, [tab]);
 
   const notify = useCallback((message: string, tone: 'info' | 'good' | 'bad' = 'info') => {
     setToast({ message, tone });
@@ -78,7 +124,7 @@ export default function App() {
         const [list, info] = await Promise.all([api.workspaces(), api.system().catch(() => null)]);
         setWorkspaces(list);
         setSystem(info);
-        if (list.length) setSelectedId(list[0].id);
+        setSelectedId((current) => (current && list.some((workspace) => workspace.id === current) ? current : list[0]?.id ?? null));
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Could not reach the studio API');
       } finally {
@@ -102,7 +148,7 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedId) return;
-    const source = new EventSource(`/api/events?workspaceId=${encodeURIComponent(selectedId)}`);
+    const source = createEventSource(`/api/events?workspaceId=${encodeURIComponent(selectedId)}`);
     const onEvent = (event: MessageEvent) => {
       try {
         const payload = JSON.parse(event.data) as { type: string; data?: { action?: string } };
@@ -148,8 +194,12 @@ export default function App() {
   );
 
   useEffect(() => {
-    document.title = selectedWorkspace ? `${selectedWorkspace.name} · Nexvanta` : 'Nexvanta Studio';
+    document.title = selectedWorkspace ? `${selectedWorkspace.name} · KK Build` : 'KK Build';
   }, [selectedWorkspace]);
+
+  useEffect(() => {
+    if (selectedId && native.available()) native.setActiveWorkspace(selectedId);
+  }, [selectedId]);
 
   return (
     <div className="app">
@@ -157,7 +207,7 @@ export default function App() {
         <div className="brand">
           <div className="brand-mark"><Icon name="logo" size={24} /></div>
           <div>
-            <div className="brand-name">NEXVANTA</div>
+            <div className="brand-name">KK BUILD</div>
             <div className="brand-sub">AI STUDIO</div>
           </div>
         </div>
@@ -224,9 +274,10 @@ export default function App() {
                 </div>
               </div>
               <div className="topbar-actions">
+                {restored && <span className="restored-tag"><Icon name="refresh" size={13} /> Resumed Project</span>}
                 {runningSession && <span className="running-tag"><span className="spinner" />{runningSession.status.replace('_', ' ')}</span>}
                 <button className="icon-btn" title="Refresh" onClick={refresh}><Icon name="refresh" size={17} /></button>
-                <button className="btn btn-primary btn-sm" onClick={() => setTab('agent')}><Icon name="spark" size={15} /> New run</button>
+                <button className="btn btn-primary btn-sm" onClick={startNewRun}><Icon name="spark" size={15} /> New run</button>
               </div>
             </header>
 
@@ -240,10 +291,31 @@ export default function App() {
               ))}
             </nav>
 
-            <div className="panel-host">
+            <div className="panel-host" ref={panelHost}>
               {loading && !overview && <div className="center-state"><Spinner label="Loading workspace…" /></div>}
               {error && <div className="banner banner-bad"><Icon name="alert" size={16} /> {error}</div>}
-              {overview && tab === 'agent' && <AgentPanel overview={overview} refreshKey={refreshKey} onChanged={refresh} notify={notify} />}
+              {overview && tab === 'agent' && (
+                <AgentPanel
+                  overview={overview}
+                  refreshKey={refreshKey}
+                  onChanged={refresh}
+                  notify={notify}
+                  targetSessionId={agentTarget?.id ?? null}
+                  targetNonce={agentTarget?.nonce ?? 0}
+                  newRunNonce={newRunNonce}
+                  onTargetConsumed={consumeAgentTarget}
+                />
+              )}
+              {overview && tab === 'repository' && (
+                <RepositoryPanel
+                  workspace={overview.workspace}
+                  refreshKey={refreshKey}
+                  onChanged={refresh}
+                  notify={notify}
+                  onOpenAgent={openAgentSession}
+                />
+              )}
+              {overview && tab === 'personal' && <PersonalAgentPanel overview={overview} refreshKey={refreshKey} onChanged={refresh} notify={notify} />}
               {overview && tab === 'editor' && (
                 <React.Suspense fallback={<div className="center-state"><Spinner label="Loading editor…" /></div>}>
                   <EditorPanel workspace={overview.workspace} refreshKey={refreshKey} onChanged={refresh} notify={notify} />
@@ -252,6 +324,7 @@ export default function App() {
               {overview && tab === 'terminal' && <TerminalPanel workspace={overview.workspace} notify={notify} onChanged={refresh} />}
               {overview && tab === 'preview' && <PreviewPanel workspace={overview.workspace} previewNonce={previewNonce} />}
               {overview && tab === 'journal' && <JournalPanel workspace={overview.workspace} refreshKey={refreshKey} />}
+              {overview && tab === 'memory' && <MemoryPanel workspace={overview.workspace} overview={overview} refreshKey={refreshKey} onChanged={refresh} notify={notify} />}
               {overview && tab === 'safety' && <SafetyPanel workspace={overview.workspace} overview={overview} refreshKey={refreshKey} onChanged={refresh} notify={notify} />}
               {overview && tab === 'inputs' && <InputsPanel workspace={overview.workspace} overview={overview} refreshKey={refreshKey} onChanged={refresh} notify={notify} />}
               {overview && tab === 'providers' && <ProvidersPanel refreshKey={refreshKey} onChanged={refresh} notify={notify} />}

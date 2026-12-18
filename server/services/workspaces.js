@@ -7,6 +7,7 @@ import { getDb, now, parseJson } from '../db.js';
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
 import { HttpError, slugify, assertWorkspaceRoot } from '../security.js';
+import { WORKSPACE_UNAVAILABLE } from './intent.js';
 
 const DEFAULT_SETTINGS = {
   allow_paid: false,
@@ -22,7 +23,7 @@ export function listWorkspaces() {
 
 export function getWorkspace(id) {
   const row = getDb().prepare('SELECT * FROM workspaces WHERE id = ?').get(id);
-  if (!row) throw new HttpError(404, 'Workspace not found');
+  if (!row) throw new HttpError(404, WORKSPACE_UNAVAILABLE);
   return hydrate(row);
 }
 
@@ -92,12 +93,12 @@ function seedDemo(root) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Nexvanta Demo</title>
+  <title>KK Build</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <main>
-    <p class="eyebrow">KR NEXVANTA AI STUDIO</p>
+    <p class="eyebrow">KK BUILD · AI STUDIO</p>
     <h1>Your studio is alive.</h1>
     <p>This workspace is a real project folder. Edit the files, run a command, or ask the agent to change it.</p>
     <button id="ping">Test the app shell</button>
@@ -120,7 +121,7 @@ button { background:var(--accent); color:#05201a; border:0; border-radius:10px; 
   document.getElementById('out').textContent = 'Shell OK — ' + new Date().toLocaleTimeString();
 });
 `,
-    'README.md': `# Nexvanta Demo Workspace
+    'README.md': `# KK Build Workspace
 
 A tiny static app used to verify the editor, terminal, preview and agent loop.
 `,
@@ -177,7 +178,7 @@ export function deleteWorkspace(id, { confirm, purge = false } = {}) {
 export function bootstrapDefaultWorkspace() {
   if (listWorkspaces().length > 0) return null;
   return createWorkspace({
-    name: 'Nexvanta Demo',
+    name: 'KK Build',
     description: 'Starter workspace with a static app to verify editor, terminal, preview and agents.',
     template: 'demo',
   });

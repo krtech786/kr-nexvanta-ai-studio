@@ -23,6 +23,9 @@ android/.gradle/
 android/app/build/
 android/build/
 android/local.properties
+android/.cache/
+android/.keystore/
+android/runtime/
 *.apk
 *.aab
 
@@ -34,3 +37,9 @@ e2e-report/
 blob-report/
 .playwright/
 data-e2e/
+
+# Locally installed media engines and models
+tools/
+
+# Delivered build artifacts (APKs, checksums)
+artifacts/

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
-import type { Approval, InputItem, Overview, Workspace } from '../types';
+import type { Approval, InputItem, MediaAnalysis, Overview, Workspace } from '../types';
 import { Icon } from '../components/Icon';
 import { bytes, EmptyState, Spinner, timeAgo } from '../ui';
+import { loadState, saveState } from '../persistence';
 
 type Notify = (message: string, tone?: 'info' | 'good' | 'bad') => void;
 
@@ -14,11 +15,12 @@ export function InputsPanel({ workspace, overview, refreshKey, onChanged, notify
   notify: Notify;
 }) {
   const [items, setItems] = useState<InputItem[]>(overview.inputs);
-  const [url, setUrl] = useState('');
-  const [text, setText] = useState('');
+  const [url, setUrl] = useState(() => loadState(`inputs.url.${workspace.id}`, ''));
+  const [text, setText] = useState(() => loadState(`inputs.text.${workspace.id}`, ''));
   const [busy, setBusy] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState(overview.sessions[0]?.id || '');
-  const [pending, setPending] = useState<{ approval: Approval; inputId: string } | null>(null);
+  const [pending, setPending] = useState<{ approval: Approval; inputId: string; action: 'transcribe' | 'analyze' } | null>(null);
+  const [analyses, setAnalyses] = useState<Record<string, MediaAnalysis>>({});
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -28,6 +30,23 @@ export function InputsPanel({ workspace, overview, refreshKey, onChanged, notify
   }, [workspace.id]);
 
   useEffect(() => { load(); }, [load, refreshKey]);
+
+  const draftsFor = useRef(workspace.id);
+  useEffect(() => {
+    if (draftsFor.current === workspace.id) return;
+    draftsFor.current = workspace.id;
+    setUrl(loadState(`inputs.url.${workspace.id}`, ''));
+    setText(loadState(`inputs.text.${workspace.id}`, ''));
+  }, [workspace.id]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveState(`inputs.url.${workspace.id}`, url), 300);
+    return () => window.clearTimeout(timer);
+  }, [url, workspace.id]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveState(`inputs.text.${workspace.id}`, text), 300);
+    return () => window.clearTimeout(timer);
+  }, [text, workspace.id]);
 
   useEffect(() => {
     if (!sessionId && overview.sessions[0]) setSessionId(overview.sessions[0].id);
@@ -91,23 +110,40 @@ export function InputsPanel({ workspace, overview, refreshKey, onChanged, notify
   };
 
   const transcribe = async (input: InputItem, approvalId?: string) => {
-    setBusy(input.id);
+    setBusy(`transcribe:${input.id}`);
     try {
       await api.transcribeInput(input.id, workspace.id, approvalId);
       setPending(null);
       notify('Transcription saved', 'good');
       await load();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 428 && err.approval) setPending({ approval: err.approval, inputId: input.id });
+      if (err instanceof ApiError && err.status === 428 && err.approval) setPending({ approval: err.approval, inputId: input.id, action: 'transcribe' });
       else notify(err instanceof Error ? err.message : 'Transcription failed', 'bad');
     } finally { setBusy(null); }
   };
 
-  const approveTranscribe = async () => {
+  const analyze = async (input: InputItem, approvalId?: string) => {
+    setBusy(`analyze:${input.id}`);
+    try {
+      const result = await api.analyzeInput(input.id, workspace.id, approvalId);
+      setAnalyses((prev) => ({ ...prev, [input.id]: result }));
+      setPending(null);
+      notify('Media analysis complete', 'good');
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 428 && err.approval) setPending({ approval: err.approval, inputId: input.id, action: 'analyze' });
+      else notify(err instanceof Error ? err.message : 'Analysis failed', 'bad');
+    } finally { setBusy(null); }
+  };
+
+  const approvePending = async () => {
     if (!pending) return;
     const input = items.find((i) => i.id === pending.inputId);
-    await api.decide(pending.approval.id, true, 'approved transcription');
-    if (input) await transcribe(input, pending.approval.id);
+    await api.decide(pending.approval.id, true, `approved ${pending.action}`);
+    if (input) {
+      if (pending.action === 'analyze') await analyze(input, pending.approval.id);
+      else await transcribe(input, pending.approval.id);
+    }
   };
 
   const remove = async (input: InputItem) => {
@@ -160,9 +196,12 @@ export function InputsPanel({ workspace, overview, refreshKey, onChanged, notify
       {pending && (
         <div className="approval-card">
           <div className="approval-icon"><Icon name="lock" size={18} /></div>
-          <div className="approval-body"><strong>Paid transcription</strong><p>Transcription uses a configured provider and may cost money. Approve this single request?</p></div>
+          <div className="approval-body">
+            <strong>{pending.action === 'analyze' ? 'Media analysis provider' : 'Provider transcription'}</strong>
+            <p>This uses a configured provider and may cost money. Approve this single request? Local engines never need approval.</p>
+          </div>
           <div className="approval-actions">
-            <button className="btn btn-primary btn-sm" onClick={approveTranscribe}>Approve</button>
+            <button className="btn btn-primary btn-sm" onClick={approvePending}>Approve</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setPending(null)}>Deny</button>
           </div>
         </div>
@@ -202,11 +241,40 @@ export function InputsPanel({ workspace, overview, refreshKey, onChanged, notify
                 </div>
                 {input.text && <p className="input-preview">{input.text.slice(0, 220)}</p>}
                 {input.stored_path && <div className="input-details"><span className="mono">{input.stored_path.split('/').slice(-1)[0]}</span></div>}
+                {(() => {
+                  const analysis = analyses[input.id] || (input.meta?.analysis as unknown as MediaAnalysis | undefined);
+                  if (!analysis) return null;
+                  return (
+                    <details className="input-analysis">
+                      <summary><Icon name="spark" size={13} /> Analysis · {analysis.summary.slice(0, 90) || 'no summary'}</summary>
+                      <div className="analysis-body">
+                        <p className="analysis-summary">{analysis.summary}</p>
+                        <div className="analysis-tools">
+                          {Object.entries(analysis.tools || {}).map(([name, value]) => (
+                            <span key={name} className={`tag ${value ? 'tag-offline' : 'tag-paid'}`}>{name}: {String(value)}</span>
+                          ))}
+                        </div>
+                        {analysis.transcript && <pre className="analysis-text">{analysis.transcript.slice(0, 4000)}</pre>}
+                        {analysis.transcript_error && <p className="bad-text">Transcript: {analysis.transcript_error}</p>}
+                        {analysis.keyframes?.length > 0 && (
+                          <p className="hint">{analysis.keyframes.length} keyframe(s): {analysis.keyframes.map((f) => `${f.timestamp_seconds ?? '?'}s`).join(', ')}</p>
+                        )}
+                        {analysis.ocr_text && <pre className="analysis-text">{analysis.ocr_text.slice(0, 2000)}</pre>}
+                        {analysis.requirements?.length > 0 && <ul>{analysis.requirements.slice(0, 8).map((r, i) => <li key={i}>{r}</li>)}</ul>}
+                        {analysis.action_items?.length > 0 && <ul>{analysis.action_items.slice(0, 8).map((r, i) => <li key={i}>{r}</li>)}</ul>}
+                        <a href={`/api/inputs/${input.id}/analysis/report`} className="mini-link">Download full report</a>
+                      </div>
+                    </details>
+                  );
+                })()}
               </div>
               <div className="input-actions">
                 <button className="btn btn-ghost btn-xs" onClick={() => attach(input)}>Attach</button>
                 {['audio', 'video'].includes(input.kind) && (
-                  <button className="btn btn-ghost btn-xs" onClick={() => transcribe(input)} disabled={busy === input.id}>{busy === input.id ? <Spinner /> : 'Transcribe'}</button>
+                  <button className="btn btn-ghost btn-xs" onClick={() => transcribe(input)} disabled={busy === `transcribe:${input.id}`}>{busy === `transcribe:${input.id}` ? <Spinner /> : 'Transcribe'}</button>
+                )}
+                {['audio', 'video', 'image'].includes(input.kind) && (
+                  <button className="btn btn-ghost btn-xs" onClick={() => analyze(input)} disabled={busy === `analyze:${input.id}`}>{busy === `analyze:${input.id}` ? <Spinner /> : 'Analyze'}</button>
                 )}
                 <button className="icon-btn" title="Delete" onClick={() => remove(input)}><Icon name="trash" size={14} /></button>
               </div>

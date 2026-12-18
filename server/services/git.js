@@ -2,16 +2,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { appendJournal } from './journal.js';
 import { emitWorkspaceEvent } from '../events.js';
-import { assertApproved } from './approvals.js';
+import { assertApproved, consumeApproval } from './approvals.js';
 import { getSecret, setSecret } from './secrets.js';
 import { HttpError, runCommand, redact, ApprovalRequired } from '../security.js';
 
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
+const BRANCH_NAME = /^(?!-)(?!.*\.\.)(?!.*@\{)(?!.*\/\/)(?!.*\/$)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}$/;
 
+/**
+ * Accept only a plain local branch name. Refspecs (`feature:main`, `+main`, `refs/heads/main`),
+ * option-like values and protected branches are all rejected: `git push` would otherwise happily
+ * write to main through a refspec even though the literal string is not "main".
+ */
 export function assertBranchAllowed(branch) {
-  if (PROTECTED_BRANCHES.has(String(branch || '').trim())) {
-    throw new HttpError(403, `Branch "${branch}" is protected: this studio never pushes to or modifies main/master.`);
+  const value = String(branch || '').trim();
+  if (!BRANCH_NAME.test(value)) throw new HttpError(400, `Invalid branch name: ${value}`);
+  const short = value.replace(/^refs\/heads\//, '');
+  if (PROTECTED_BRANCHES.has(short) || PROTECTED_BRANCHES.has(short.split('/').pop())) {
+    throw new HttpError(403, `Branch "${short}" is protected: this studio never pushes to or modifies main/master.`);
   }
+  return short;
+}
+
+function assertRemoteName(remote) {
+  const value = String(remote || '').trim();
+  if (!/^[A-Za-z0-9._-]{1,80}$/.test(value) || value.startsWith('-')) throw new HttpError(400, 'Invalid remote name');
+  return value;
 }
 
 function q(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
@@ -77,17 +93,17 @@ export async function gitInit(workspace) {
 }
 
 export async function gitPush(workspace, { approvalId, remote = 'origin', branch } = {}) {
+  const safeRemote = assertRemoteName(remote);
   const current = (await git(workspace, 'rev-parse --abbrev-ref HEAD')).stdout.trim();
-  const targetBranch = String(branch || current || '').trim();
-  assertBranchAllowed(targetBranch);
+  const targetBranch = assertBranchAllowed(branch || current);
   if (!approvalId) {
-    throw new ApprovalRequired('git_push', { remote, branch: targetBranch, reason: 'Pushing publishes code to an external service.' });
+    throw new ApprovalRequired('git_push', { remote: safeRemote, branch: targetBranch, reason: 'Pushing publishes code to an external service.' });
   }
   const approval = assertApproved(workspace.id, approvalId, 'git_push');
   if (approval.payload?.branch && approval.payload.branch !== targetBranch) {
     throw new HttpError(403, 'Approval was issued for a different branch');
   }
-  if (approval.payload?.remote && approval.payload.remote !== remote) {
+  if (approval.payload?.remote && approval.payload.remote !== safeRemote) {
     throw new HttpError(403, 'Approval was issued for a different remote');
   }
 
@@ -95,18 +111,19 @@ export async function gitPush(workspace, { approvalId, remote = 'origin', branch
   if (dirty) throw new HttpError(409, 'Uncommitted changes: commit before pushing so the remote matches a known state');
 
   const checks = await runPrePushChecks(workspace);
-  const result = await git(workspace, `push ${q(remote)} ${q(targetBranch)}`, { timeoutMs: 120_000 });
+  consumeApproval(approval.id, 'git_push');
+  const result = await git(workspace, `push ${q(safeRemote)} ${q(targetBranch)}`, { timeoutMs: 120_000 });
   if (result.code !== 0) throw new HttpError(502, `Push failed: ${redact(result.stderr).slice(0, 500)}`);
   const head = (await git(workspace, 'rev-parse HEAD')).stdout.trim();
-  const remoteHead = (await git(workspace, `ls-remote ${q(remote)} ${q(`refs/heads/${targetBranch}`)}`)).stdout.split(/\s+/)[0];
+  const remoteHead = (await git(workspace, `ls-remote ${q(safeRemote)} ${q(`refs/heads/${targetBranch}`)}`)).stdout.split(/\s+/)[0];
   const verified = Boolean(remoteHead) && remoteHead === head;
   appendJournal(workspace.id, 'git.push', 'user', {
-    remote, branch: targetBranch, head, verified, pre_push_checks: checks.ran,
+    remote: safeRemote, branch: targetBranch, head, verified, pre_push_checks: checks.ran,
   });
   emitWorkspaceEvent(workspace.id, 'git.changed', { action: 'push', verified });
   return {
     pushed: verified, command_ok: true, verified, head, remote_head: remoteHead || null,
-    remote, branch: targetBranch, checks,
+    remote: safeRemote, branch: targetBranch, checks,
   };
 }
 
@@ -145,8 +162,11 @@ export async function gitRemotes(workspace) {
 }
 
 export function setGitHubToken(token) {
-  if (!token) throw new HttpError(400, 'Token required');
-  setSecret('github:token', token);
+  const value = String(token || '').trim();
+  if (!value) throw new HttpError(400, 'Token required');
+  if (value.length > 500) throw new HttpError(400, 'Token is too long');
+  if (/\s/.test(value)) throw new HttpError(400, 'Token must not contain whitespace');
+  setSecret('github:token', value);
 }
 
 function githubEnv() {
@@ -156,20 +176,28 @@ function githubEnv() {
 }
 
 export async function createGitHubRepo(workspace, { approvalId, name, privateRepo = true, push = false } = {}) {
+  const repoName = String(name || workspace.slug).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || workspace.slug;
   if (push) {
     const current = (await git(workspace, 'rev-parse --abbrev-ref HEAD')).stdout.trim();
     assertBranchAllowed(current);
   }
   if (!approvalId) {
     throw new ApprovalRequired('github_create_repo', {
-      name: name || workspace.slug, private: privateRepo,
+      name: repoName, private: privateRepo, push,
       reason: 'Creates a repository on an external service.',
     });
   }
-  assertApproved(workspace.id, approvalId, 'github_create_repo');
+  const approval = assertApproved(workspace.id, approvalId, 'github_create_repo');
+  if (approval.payload?.name && approval.payload.name !== repoName) throw new HttpError(403, 'Approval was issued for a different repository name');
+  if (approval.payload && 'private' in approval.payload && Boolean(approval.payload.private) !== Boolean(privateRepo)) {
+    throw new HttpError(403, 'Approval was issued for a different repository visibility');
+  }
+  if (approval.payload && 'push' in approval.payload && Boolean(approval.payload.push) !== Boolean(push)) {
+    throw new HttpError(403, 'Approval was issued without/with a push');
+  }
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || getSecret('github:token');
   if (!token) throw new HttpError(401, 'GitHub token not configured');
-  const repoName = String(name || workspace.slug).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
+  consumeApproval(approval.id, 'github_create_repo');
   const result = await runCommand(
     `gh repo create ${q(repoName)} --${privateRepo ? 'private' : 'public'} --source ${q(workspace.path)} --remote origin ${push ? '--push' : ''}`,
     { cwd: workspace.path, timeoutMs: 120_000, env: { GH_TOKEN: token, GITHUB_TOKEN: token } },
@@ -184,9 +212,15 @@ export async function createGitHubRepo(workspace, { approvalId, name, privateRep
     repo = JSON.parse(view.stdout);
     verified = !!repo.url;
   } catch { verified = false; }
-  appendJournal(workspace.id, 'github.repo_created', 'user', { name: repoName, verified, private: privateRepo });
+  let pushed = null;
+  if (push && verified) {
+    const head = (await git(workspace, 'rev-parse HEAD')).stdout.trim();
+    const remoteHead = (await git(workspace, 'ls-remote origin HEAD')).stdout.split(/\s+/)[0];
+    pushed = Boolean(remoteHead) && remoteHead === head;
+  }
+  appendJournal(workspace.id, 'github.repo_created', 'user', { name: repoName, verified, pushed, private: privateRepo });
   emitWorkspaceEvent(workspace.id, 'git.changed', { action: 'github_create', verified });
-  return { created: result.code === 0, verified, repo, output: redact(result.stdout + result.stderr).slice(0, 1000) };
+  return { created: result.code === 0, verified, pushed, repo, output: redact(result.stdout + result.stderr).slice(0, 1000) };
 }
 
 export async function githubStatus() {

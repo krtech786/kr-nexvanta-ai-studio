@@ -3,6 +3,7 @@ import { api } from '../api';
 import type { Overview, SystemInfo, Workspace } from '../types';
 import { Icon } from '../components/Icon';
 import { timeAgo } from '../ui';
+import { native } from '../native';
 
 type Notify = (message: string, tone?: 'info' | 'good' | 'bad') => void;
 
@@ -75,6 +76,16 @@ export function SystemPanel({ workspace, overview, refreshKey, onChanged, notify
                   <div className="kv"><span>Hardware-backed</span><code>{info.security.hardware_backed_key ? 'yes' : 'no (Keystore bridge not implemented)'}</code></div>
                 </>
               )}
+              {native.available() && (() => {
+                const keystore = native.keystoreStatus();
+                return (
+                  <>
+                    <div className="kv"><span>Android shell</span><code>attached</code></div>
+                    <div className="kv"><span>App Keystore</span><code>{keystore?.available ? (keystore.hardwareBacked ? 'hardware-backed' : 'software-backed') : 'unavailable'}</code></div>
+                    <div className="kv"><span>Background watch</span><code>{native.watchedSession() ? native.watchedSession().slice(0, 8) : 'idle'}</code></div>
+                  </>
+                );
+              })()}
               <div className="kv"><span>Database</span><code>SQLite · WAL</code></div>
             </>
           ) : <div className="rail-empty pad">Loading…</div>}

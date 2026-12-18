@@ -4,7 +4,8 @@ type IconName =
   | 'logo' | 'robot' | 'code' | 'terminal' | 'eye' | 'book' | 'shield' | 'upload'
   | 'cpu' | 'plug' | 'plus' | 'refresh' | 'play' | 'stop' | 'check' | 'x'
   | 'folder' | 'file' | 'chevron' | 'git' | 'save' | 'trash' | 'external'
-  | 'alert' | 'spark' | 'send' | 'lock' | 'database' | 'clock' | 'search' | 'download';
+  | 'alert' | 'spark' | 'send' | 'lock' | 'database' | 'clock' | 'search' | 'download' | 'mic' | 'camera' | 'paperclip'
+  | 'merge' | 'key' | 'link' | 'cloud';
 
 const paths: Record<IconName, React.ReactNode> = {
   logo: <><path d="M12 2 21 7v10l-9 5-9-5V7l9-5Z" /><path d="M12 7v10M7.5 9.5l9 5M16.5 9.5l-9 5" opacity=".55" /></>,
@@ -38,6 +39,13 @@ const paths: Record<IconName, React.ReactNode> = {
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-4-4" /></>,
   download: <><path d="M12 3v12M7 10l5 5 5-5" /><path d="M4 21h16" /></>,
+  mic: <><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 17v5" /></>,
+  camera: <><path d="M4 7h3l2-2h6l2 2h3v12H4Z" /><circle cx="12" cy="13" r="3.5" /></>,
+  paperclip: <><path d="m7 17 8.5-8.5a4.5 4.5 0 0 1 6.4 6.4L12 24.8a6.5 6.5 0 0 1-9.2-9.2L17 1.4" transform="scale(.82) translate(1.5 1)" /></>,
+  merge: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="12" r="2" /><path d="M6 7v10M8 5h3a4 4 0 0 1 4 4v1M8 19h3a4 4 0 0 0 4-4v-1" /></>,
+  key: <><circle cx="8" cy="15" r="4" /><path d="m11 12 8-8M15 8l3 3M13 10l2 2" /></>,
+  link: <><path d="M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1" /><path d="M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1" /></>,
+  cloud: <><path d="M7 18a4 4 0 0 1-.5-8A6 6 0 0 1 18 9a4.5 4.5 0 0 1 1 9H7Z" /></>,
 };
 
 export function Icon({ name, size = 18, className = '' }: { name: IconName; size?: number; className?: string }) {
