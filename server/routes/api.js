@@ -232,6 +232,11 @@ router.post('/approvals/:approvalId/decide', wrap(async (req, res) => {
 
 router.get('/providers', wrap(async (req, res) => res.json(providers.listProviders())));
 
+// Secret-safe configuration transfer: keys are never included in exports or imports.
+router.get('/providers/export', wrap(async (req, res) => res.json(providers.exportProviderConfig())));
+
+router.post('/providers/import', wrap(async (req, res) => res.json(providers.importProviderConfig(req.body || {}))));
+
 router.post('/providers', wrap(async (req, res) => res.status(201).json(providers.createProvider(req.body || {}))));
 
 router.patch('/providers/:providerId', wrap(async (req, res) => res.json(providers.updateProvider(req.params.providerId, req.body || {}))));

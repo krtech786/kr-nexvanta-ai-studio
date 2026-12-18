@@ -1023,3 +1023,81 @@ export function ensureOfflineProvider() {
     supports_tools: true,
   });
 }
+
+const CONFIG_EXPORT_FORMAT = 'nexvanta-provider-config-v1';
+
+/** Non-secret, portable provider configuration. API keys are never exported. */
+export function exportProviderConfig() {
+  const rows = getDb().prepare(
+    'SELECT id, name, kind, base_url, model, priority, enabled, paid, supports_tools, daily_requests, daily_tokens FROM providers ORDER BY priority ASC, name ASC',
+  ).all();
+  return {
+    format: CONFIG_EXPORT_FORMAT,
+    exported_at: now(),
+    providers: rows.map((row) => ({
+      name: row.name,
+      kind: row.kind,
+      base_url: row.base_url,
+      model: row.model,
+      priority: Number(row.priority),
+      enabled: !!row.enabled,
+      paid: !!row.paid,
+      supports_tools: !!row.supports_tools,
+      daily_requests: Number(row.daily_requests),
+      daily_tokens: Number(row.daily_tokens),
+      key_configured: hasSecret(secretRef(row.id)),
+    })),
+  };
+}
+
+/**
+ * Idempotent merge import. Matches by kind+name+base_url, never writes secrets,
+ * and reports providers that still need a locally entered API key.
+ */
+export function importProviderConfig(payload = {}) {
+  const list = Array.isArray(payload?.providers) ? payload.providers : [];
+  if (!list.length) throw new HttpError(400, 'No providers found in import');
+  if (list.length > 200) throw new HttpError(400, 'Import contains too many providers');
+  const byKey = new Map(listProviders().map((p) => [`${p.kind}|${p.name}|${p.base_url}`, p]));
+  const result = { format: CONFIG_EXPORT_FORMAT, created: 0, updated: 0, skipped: 0, needs_key: [], paid: 0 };
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) { result.skipped += 1; continue; }
+    if (entry.api_key !== undefined || entry.key !== undefined || entry.secret !== undefined) {
+      throw new HttpError(400, 'API keys are never imported; enter your own key on this device after import');
+    }
+    const kind = String(entry.kind || 'openai');
+    if (!KINDS.has(kind)) { result.skipped += 1; continue; }
+    const name = String(entry.name || '').trim().slice(0, 80);
+    const baseUrl = String(entry.base_url || (kind === 'ollama' ? 'http://127.0.0.1:11434' : '')).trim();
+    const model = String(entry.model || (kind === 'offline' ? 'offline-demo' : '')).trim();
+    if (!name || (kind !== 'offline' && (!baseUrl || !model))) { result.skipped += 1; continue; }
+    const patch = {
+      name, kind, base_url: baseUrl, model,
+      priority: Number.isFinite(Number(entry.priority)) ? Number(entry.priority) : 100,
+      enabled: entry.enabled !== false,
+      paid: entry.paid === true,
+      supports_tools: entry.supports_tools !== false,
+      daily_requests: Math.max(0, Number(entry.daily_requests) || 0),
+      daily_tokens: Math.max(0, Number(entry.daily_tokens) || 0),
+    };
+    if (patch.paid) result.paid += 1;
+    const key = `${kind}|${name}|${baseUrl}`;
+    try {
+      const existing = byKey.get(key);
+      if (existing) {
+        updateProvider(existing.id, patch);
+        result.updated += 1;
+        if (patch.kind === 'openai' && !hasSecret(secretRef(existing.id))) result.needs_key.push({ id: existing.id, name });
+      } else {
+        const created = createProvider(patch);
+        byKey.set(key, created);
+        result.created += 1;
+        if (!created.has_key && patch.kind === 'openai') result.needs_key.push({ id: created.id, name });
+      }
+    } catch (err) {
+      if (err instanceof HttpError) { result.skipped += 1; continue; }
+      throw err;
+    }
+  }
+  return result;
+}

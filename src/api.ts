@@ -1,6 +1,6 @@
 import type {
   Approval, ChatConversation, ChatDetail, Checkpoint, CheckpointDiff, InputItem, JournalEntry, McpServer, MediaAnalysis, MemoryItem, MemorySnapshot, Overview,
-  ProjectState, Provider, Session, SystemInfo, Workspace, GitStatus, FileEntry, TerminalJob,
+  ProjectState, Provider, ProviderConfigExport, ProviderImportResult, Session, SystemInfo, Workspace, GitStatus, FileEntry, TerminalJob,
   RepositoryConnection, RepositorySearchResponse, RepositoryAnalysis, RepositoryAnalysisList,
   RepositorySyncRun, RepositorySyncStatus, RepositoryBranches, RepositoryCompare, RepositoryFileDiff,
   RepositoryCommit, OAuthProviderInfo, OAuthConnection, OAuthStartResponse,
@@ -104,6 +104,8 @@ export const api = {
     request<Approval>(`/approvals/${approvalId}/decide`, { method: 'POST', body: JSON.stringify({ approve, note }) }),
 
   providers: () => request<Provider[]>('/providers'),
+  exportProviderConfig: () => request<ProviderConfigExport>('/providers/export'),
+  importProviderConfig: (config: ProviderConfigExport) => request<ProviderImportResult>('/providers/import', { method: 'POST', body: JSON.stringify(config) }),
   createProvider: (data: Record<string, unknown>) => request<Provider>('/providers', { method: 'POST', body: JSON.stringify(data) }),
   updateProvider: (id: string, data: Record<string, unknown>) => request<Provider>(`/providers/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   deleteProvider: (id: string) => request<{ deleted: boolean }>(`/providers/${id}`, { method: 'DELETE' }),

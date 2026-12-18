@@ -156,6 +156,33 @@ export interface Provider {
   updated_at: string;
 }
 
+export interface ProviderConfigExport {
+  format: string;
+  exported_at: string;
+  providers: {
+    name: string;
+    kind: string;
+    base_url: string;
+    model: string;
+    priority: number;
+    enabled: boolean;
+    paid: boolean;
+    supports_tools: boolean;
+    daily_requests: number;
+    daily_tokens: number;
+    key_configured: boolean;
+  }[];
+}
+
+export interface ProviderImportResult {
+  format: string;
+  created: number;
+  updated: number;
+  skipped: number;
+  needs_key: { id: string; name: string }[];
+  paid: number;
+}
+
 export interface ChatProviderPreview {
   provider: { id: string; name: string; model: string; kind: string } | null;
   skipped_providers: {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { Provider } from '../types';
 import { Icon } from '../components/Icon';
@@ -31,6 +31,8 @@ export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: 
   const [error, setError] = useState<string | null>(null);
   const [github, setGithub] = useState<{ configured: boolean; authenticated: boolean; login?: string | null; error?: string | null } | null>(null);
   const [token, setToken] = useState('');
+  const [configStatus, setConfigStatus] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -130,6 +132,45 @@ export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: 
     }
   };
 
+  const exportConfig = async () => {
+    setBusy('export');
+    try {
+      const config = await api.exportProviderConfig();
+      const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `kk-build-providers-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+      const configured = config.providers.filter((p) => p.key_configured).length;
+      setConfigStatus(`Exported ${config.providers.length} providers (no API keys; ${configured} key slots marked as configured).`);
+      notify('Provider configuration exported without keys', 'good');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Export failed', 'bad');
+    } finally { setBusy(null); }
+  };
+
+  const importConfig = async (file: File | undefined) => {
+    if (!file) return;
+    setBusy('import');
+    try {
+      const text = await file.text();
+      const config = JSON.parse(text);
+      const result = await api.importProviderConfig(config);
+      setConfigStatus(`Imported: ${result.created} created, ${result.updated} updated, ${result.skipped} skipped, ${result.paid} paid. Keys are never imported.`);
+      if (result.needs_key.length) setConfigStatus((prev) => `${prev} ${result.needs_key.length} provider(s) need a locally entered API key.`);
+      notify(result.created + result.updated > 0 ? 'Provider configuration imported' : 'No providers imported', result.created + result.updated > 0 ? 'good' : 'info');
+      await load();
+      onChanged();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Import failed', 'bad');
+    } finally {
+      setBusy(null);
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+
   const saveToken = async () => {
     if (!token.trim()) return;
     setBusy('github');
@@ -152,9 +193,15 @@ export function ProvidersPanel({ refreshKey, onChanged, notify }: { refreshKey: 
             <h2>AI providers</h2>
             <span className="hint">routing order by priority · circuit breaker · daily quotas</span>
           </div>
-          <button className="btn btn-primary btn-sm" onClick={openNew}><Icon name="plus" size={14} /> Add provider</button>
+          <div className="provider-actions">
+            <button className="btn btn-ghost btn-sm" onClick={exportConfig} disabled={busy === 'export'}>{busy === 'export' ? <Spinner /> : <Icon name="download" size={14} />} Export config</button>
+            <button className="btn btn-ghost btn-sm" onClick={() => fileRef.current?.click()} disabled={busy === 'import'}>{busy === 'import' ? <Spinner /> : <Icon name="upload" size={14} />} Import config</button>
+            <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(e) => void importConfig(e.target.files?.[0])} />
+            <button className="btn btn-primary btn-sm" onClick={openNew}><Icon name="plus" size={14} /> Add provider</button>
+          </div>
         </div>
         <p className="hint pad-x">The router skips disabled, cooling-down, over-quota and unapproved paid providers, then tries the next one. The built-in offline demo always provides a zero-budget fallback.</p>
+        {configStatus && <p className="hint pad-x" role="status">{configStatus}</p>}
 
         {showForm && (
           <form className="provider-form" onSubmit={save}>
