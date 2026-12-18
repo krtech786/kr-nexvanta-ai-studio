@@ -8,7 +8,7 @@ test('offline agent run plans, executes tools, writes a report and verifies its 
   const env = await setup('agent');
   t.after(() => env.cleanup());
   const session = await env.agent.createSession(env.workspace, {
-    goal: 'Create project notes for the launch checklist',
+    goal: 'Create NOTES.md with the launch checklist',
   });
   assert.ok(session.id);
   const finished = await waitFor(async () => {
@@ -35,6 +35,8 @@ test('offline agent run plans, executes tools, writes a report and verifies its 
 
   const checkpoints = env.checkpoints.listCheckpoints(env.workspace.id);
   assert.ok(checkpoints.some((cp) => cp.label.startsWith(`session:${session.id}`)));
+  assert.ok(finished.checkpoint, 'session detail exposes its latest checkpoint for recovery');
+  assert.match(finished.checkpoint.label, new RegExp(`^session:${session.id}`));
 
   const verified = env.journal.verifyJournal(env.workspace.id);
   assert.equal(verified.ok, true);
@@ -49,7 +51,7 @@ test('offline agent run plans, executes tools, writes a report and verifies its 
 test('crash recovery marks running work interrupted and resume completes it', async (t) => {
   const env = await setup('resume');
   t.after(() => env.cleanup());
-  const session = await env.agent.createSession(env.workspace, { goal: 'Create project notes for recovery test' });
+  const session = await env.agent.createSession(env.workspace, { goal: 'Create NOTES.md for recovery test' });
   await waitFor(() => {
     const s = env.agent.getSession(session.id);
     return s.status === 'completed' ? s : null;
@@ -63,6 +65,9 @@ test('crash recovery marks running work interrupted and resume completes it', as
   const interrupted = env.agent.getSession(session.id);
   assert.equal(interrupted.status, 'interrupted');
   assert.ok(interrupted.tasks.every((task) => task.status === 'interrupted'));
+  const recoveryJournal = env.journal.listJournal(env.workspace.id, { limit: 500 }).filter((row) => row.type === 'session.recovered');
+  assert.equal(recoveryJournal.length, 1, 'every recovery attempt is recorded in the journal');
+  assert.equal(recoveryJournal[0].payload.session_id, session.id);
 
   await env.agent.resumeSession(session.id);
   const finished = await waitFor(() => {
@@ -89,4 +94,38 @@ test('a command needing approval pauses the run and resumes after approval', asy
   assert.equal(approved.note, 'allowed for test');
   assert.equal(env.journal.verifyJournal(env.workspace.id).ok, true);
   setSecret('unused:test', 'x');
+});
+
+test('the scheduler respects pause between rounds and resume finishes the remaining work', async (t) => {
+  const env = await setup('pause');
+  t.after(() => env.cleanup());
+  const session = await env.agent.createSession(env.workspace, { goal: 'Create NOTES.md for pause test' });
+  await waitFor(() => {
+    const s = env.agent.getSession(session.id);
+    return s.status === 'completed' ? s : null;
+  }, { timeoutMs: 20_000 });
+
+  assert.throws(() => env.agent.pauseSession(session.id), /already completed/);
+
+  // Rewind into a paused mid-run state: all tasks pending, session paused.
+  env.db.prepare("UPDATE sessions SET status='paused' WHERE id=?").run(session.id);
+  env.db.prepare("UPDATE tasks SET status='pending' WHERE session_id=?").run(session.id);
+
+  const paused = await env.agent.runSession(session.id);
+  assert.equal(paused.status, 'paused');
+  const statuses = env.agent.getSession(session.id).tasks.map((task) => task.status);
+  assert.ok(statuses.every((status) => status === 'pending'), `paused run must not execute tasks: ${statuses}`);
+  assert.ok(env.agent.listActiveSessions().some((row) => row.id === session.id), 'a paused run is discoverable by the Android shell');
+
+  await env.agent.resumeSession(session.id);
+  const finished = await waitFor(() => {
+    const s = env.agent.getSession(session.id);
+    return s.status === 'completed' ? s : null;
+  }, { timeoutMs: 20_000 });
+  assert.equal(finished.status, 'completed');
+  assert.ok(finished.tasks.every((task) => task.status === 'completed'));
+  assert.equal(env.agent.listActiveSessions().some((row) => row.id === session.id), false);
+  const types = env.journal.listJournal(env.workspace.id, { limit: 500 }).map((row) => row.type);
+  assert.ok(types.includes('session.paused_ack'));
+  assert.ok(types.includes('session.resumed'));
 });
